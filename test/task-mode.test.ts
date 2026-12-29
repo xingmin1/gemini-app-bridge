@@ -5206,16 +5206,18 @@ it("a selected Task with no model button throws the logged error before opening 
 
 it.each([
   { scenario: "slow upload completes, and an attempted send with timing is followed by a late DOM turn",
-    uploadAt: 19_500, fails: false, uploadError: null, streamEntries: 1 },
-  { scenario: "an attempted send without a resource timing is also kept under one ID",
-    uploadAt: 2_500, fails: false, uploadError: null, streamEntries: 0 },
+    uploadAt: 19_500, fails: false, uploadError: null, streamEntries: 1, responseStatus: 201 },
+  { scenario: "an attempted send without a stream timing is kept under one ID with an opaque upload",
+    uploadAt: 2_500, fails: false, uploadError: null, streamEntries: 0, responseStatus: 0 },
   { scenario: "preview and icon without observed completion never sends",
     uploadAt: Infinity, fails: false, uploadError: "UPLOAD_NOT_READY", streamEntries: 0 },
+  { scenario: "visible HTTP 413 without an error banner never sends",
+    uploadAt: 2_500, fails: false, uploadError: "UPLOAD_NOT_READY", streamEntries: 0, responseStatus: 413 },
   { scenario: "visible upload failure after preview never sends",
     uploadAt: 2_500, fails: true, uploadError: "UPLOAD_FAILED", streamEntries: 0 },
-])("handles Task across upload, content, background and driver: $scenario", async ({ uploadAt, fails, uploadError, streamEntries }) => {
+])("handles Task across upload, content, background and driver: $scenario", async ({ uploadAt, fails, uploadError, streamEntries, responseStatus }) => {
   const events: string[] = [];
-  const resources: { name: string }[] = [];
+  const resources: { name: string; responseStatus?: number }[] = [];
   let fileDispatches = 0;
   let uploadStarted = 0;
   let observedUpload = false;
@@ -5255,7 +5257,7 @@ it.each([
       h.advanceTime(Number(msg.ms) || 0);
       if (uploadStarted && !observedUpload && h.getTime() - uploadStarted >= uploadAt) {
         observedUpload = true;
-        resources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic" });
+        resources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic", responseStatus });
         if (fails) new MockElement(['[role="alert"]'], "Upload failed", {}, area);
       }
     }

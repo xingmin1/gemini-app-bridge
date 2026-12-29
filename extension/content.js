@@ -3575,7 +3575,11 @@
       if (typeof performance?.getEntriesByType !== "function") return 0;
       return performance
         .getEntriesByType("resource")
-        .filter((r) => typeof r.name === "string" && r.name.includes("google.com/upload/") && r.name.includes("upload_id="))
+        .filter((r) =>
+          typeof r.name === "string" && r.name.includes("google.com/upload/") && r.name.includes("upload_id=") &&
+          // A completed timing is not a successful upload when HTTP failure is visible.
+          !(taskFileBatch && r.responseStatus >= 400 && r.responseStatus < 600)
+        )
         .length;
     };
     if (isLiveGeminiHost && typeof performance?.clearResourceTimings === "function") {
