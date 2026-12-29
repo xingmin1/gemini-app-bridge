@@ -32,6 +32,7 @@ export interface SubmitPromptResult {
   prevLastResponseHtmlLength: number;
   submissionUnconfirmed?: true;
   submissionObservation?: { dispatch: "pointer" | "click" | "enter"; streamTimingDelta: number };
+  foregroundEvidence?: string;
   gateSnapshot?: SessionSnapshot;
 }
 
@@ -252,7 +253,7 @@ export interface GeminiDriver {
   }>;
 
   uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }>;
-  submitPrompt(prompt: string, mode?: GeminiChatMode): Promise<SubmitPromptResult>;
+  submitPrompt(prompt: string, mode?: GeminiChatMode, foregroundTask?: boolean): Promise<SubmitPromptResult>;
   confirmResearchPlan(): Promise<{ confirmed: boolean; gateSnapshot?: SessionSnapshot }>;
   stopGeneration(): Promise<{ stopped: boolean; gateSnapshot?: SessionSnapshot }>;
 

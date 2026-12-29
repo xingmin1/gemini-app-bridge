@@ -5881,9 +5881,10 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
   switch (method) {
     case "ensure_ready": {
       if (tabSlot === "default" && params.authUser !== undefined) sessionAuthUser = params.authUser;
+      const foregroundTask = params.bringToFront === true && /^job_[a-f0-9]{12}$/.test(tabSlot);
       let tab = await ensureManagedTab({
         navigateIfNeeded: params.navigateIfNeeded !== false,
-        bringToFront: false,
+        bringToFront: foregroundTask,
         authUser: params.authUser,
         forceReload: Boolean(params.forceReload),
         tabSlot,
@@ -5893,6 +5894,12 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
       }
       if (isErrorPageUrl(tab.url || "")) {
         throw new Error(`FRONTEND_NOT_LOADED: Gemini page failed to load in Chrome (${tab.url}).`);
+      }
+      if (foregroundTask && isGeminiAppRoute(tab.url || "")) {
+        const win = await chrome.windows.update(tab.windowId, { focused: true });
+        if (!win?.focused || !(await chrome.tabs.get(tab.id)).active) {
+          throw new Error("FOREGROUND_TASK_NOT_VISIBLE: Chrome did not select and focus this Task tab.");
+        }
       }
       return { tabId: tab.id, url: tab.url || "" };
     }
@@ -6167,7 +6174,7 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
     case "extract_raw_turn":
     case "extract_raw_conversation": {
       const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot });
-      const res = await sendToContentScript(tab, { action: method, ...params });
+      const res = await sendToContentScript(tab, { action: method, ...params }, params.foregroundTask !== true);
       if (res.__offOriginGate) {
         return { gateSnapshot: res.__offOriginGate };
       }

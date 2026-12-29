@@ -71,6 +71,7 @@ export interface AskOptions {
   newChat?: boolean;
   keepInHistory?: boolean;
   allowActiveTabReuse?: boolean;
+  foregroundTask?: boolean;
   authUser?: string;
   wait?: boolean;
   researchPlanAction?: "auto_confirm" | "pause";
@@ -2783,6 +2784,12 @@ export class JobManager {
       throw new Error("Cannot combine isolation='temporary' with keepInHistory=true.");
     }
     const keepInHistory = Boolean(effectiveOpts.keepInHistory);
+    const foregroundTask = effectiveOpts.foregroundTask === true;
+    if (foregroundTask && (chatMode !== "task" || !effectiveOpts.newChat || !keepInHistory ||
+        effectiveOpts.conversationId || effectiveOpts.sessionKey || effectiveOpts.allowActiveTabReuse ||
+        this.driver.connectionMode !== "extension" || !this.driver.supportsTabSlots?.())) {
+      throw new Error("FOREGROUND_TASK_REQUIRES_FRESH_TAB: Select only a new isolated extension Task tab kept in history.");
+    }
     const reuseActiveTab = Boolean(
       effectiveOpts.allowActiveTabReuse && !effectiveOpts.newChat && !effectiveOpts.sessionKey && !effectiveOpts.conversationId,
     );
@@ -3062,7 +3069,7 @@ export class JobManager {
       return await this.runInJobSlot(tabSlot, async () => {
         await this.driver.ensureReady({
           navigateIfNeeded: true,
-          bringToFront: false,
+          bringToFront: foregroundTask,
           authUser: opts.authUser,
         });
 
@@ -3265,7 +3272,9 @@ export class JobManager {
         let submitRes: Awaited<ReturnType<GeminiDriver["submitPrompt"]>>;
         try {
           submitRes = chatMode === "task"
-            ? await this.driver.submitPrompt(domPrompt, "task")
+            ? foregroundTask
+              ? await this.driver.submitPrompt(domPrompt, "task", true)
+              : await this.driver.submitPrompt(domPrompt, "task")
             : await this.driver.submitPrompt(domPrompt);
         } catch (submitErr) {
           // A legacy Task error cannot prove that the first send was not accepted.
@@ -3352,6 +3361,10 @@ export class JobManager {
         job.lastClientActivityAt = job.submittedAt;
         job.submitted = true;
 
+        const foregroundEvidence = submitRes.foregroundEvidence;
+        const foregroundNote = foregroundTask && typeof foregroundEvidence === "string" &&
+            /^\[foreground=visible card=(yes|no) hit=(button|host) requestTiming=(seen|unobserved) user=(yes|no) reply=(yes|no) stop=(yes|no) pageError=(yes|no)\]$/.test(foregroundEvidence)
+          ? foregroundEvidence : "";
         if (submitRes.submissionUnconfirmed) {
           const observed = submitRes.submissionObservation;
           const detail = observed &&
@@ -3362,7 +3375,8 @@ export class JobManager {
           return {
             ok: true,
             handedOffToAsync: true,
-            note: "SUBMISSION_UNCONFIRMED: Task send was attempted without confirmation. Poll the same job; do not resend." + detail,
+            note: "SUBMISSION_UNCONFIRMED: Task send was attempted without confirmation. Poll the same job; do not resend." + detail +
+              (foregroundNote ? " " + foregroundNote : ""),
             job: this.formatSnapshot(job),
           };
         }
@@ -3383,7 +3397,7 @@ export class JobManager {
           ) {
             this.startBackgroundAutoDriver(job);
           }
-          return { ok: true, job: this.formatSnapshot(job) };
+          return { ok: true, ...(foregroundNote ? { note: foregroundNote } : {}), job: this.formatSnapshot(job) };
         }
 
         const remainingTimeoutMs = Math.max(5_000, deadline - Date.now());

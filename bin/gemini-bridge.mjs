@@ -625,6 +625,7 @@ export function buildAskArgs(argv) {
     "session-key": { type: "string" },
     "conversation-id": { type: "string" },
     "new-chat": { type: "boolean" },
+    "foreground-task": { type: "boolean" },
     "keep-in-history": { type: "boolean" },
     model: { type: "string" },
     feature: { type: "string" },
@@ -719,6 +720,7 @@ export function buildAskArgs(argv) {
   if (opts["session-key"]) args.sessionKey = opts["session-key"];
   if (opts["conversation-id"]) args.conversationId = opts["conversation-id"];
   if (opts["new-chat"]) args.newChat = true;
+  if (opts["foreground-task"]) args.foregroundTask = true;
   if (opts["keep-in-history"] !== undefined) args.keepInHistory = Boolean(opts["keep-in-history"]);
   if (opts.model) args.model = opts.model;
   if (featureName) args.feature = featureName;
@@ -1073,6 +1075,7 @@ Core Commands:
     --mode chat|task  --output-dir <dir>  --task-approval report_only|auto_allow_once
     --isolation temporary|session|persistent
     --session-key <k>  --conversation-id <id>  --new-chat  --keep-in-history
+    --foreground-task (with --mode task --new-chat --keep-in-history)
     --model Carbon|Neon|Hydrogen|Auto  --feature default|deep_research|create_image|canvas
     --research-plan auto_confirm|pause (for --feature deep_research; default auto_confirm)
     --gem <id>  --notebook <id> (repeatable)  --file <path> (repeatable; runs redact-check)

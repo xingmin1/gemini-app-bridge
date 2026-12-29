@@ -38,6 +38,8 @@ const ASK_INPUT = {
     .boolean()
     .default(false)
     .describe("Force a fresh session chat when sessionKey is omitted."),
+  foregroundTask: z.boolean().optional()
+    .describe("Select and observe only the new isolated Task tab; requires newChat and keepInHistory."),
   keepInHistory: z
     .boolean()
     .default(false)

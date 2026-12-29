@@ -44,9 +44,12 @@ for (const rel of extJsFiles) {
       !/chrome\.windows\.create\b/.test(line),
       `${rel}:${idx + 1} forbids chrome.windows.create (zero-popup rule)`,
     );
+    const explicitTaskFocus = rel === "extension/background.js" &&
+      line.trim() === "const win = await chrome.windows.update(tab.windowId, { focused: true });" &&
+      (lines[idx - 1] || "").trim().startsWith("if (foregroundTask && isGeminiAppRoute(");
     check(
-      !/focused\s*:\s*true/.test(line),
-      `${rel}:${idx + 1} forbids focused: true (zero-focus-stealing rule)`,
+      !/focused\s*:\s*true/.test(line) || explicitTaskFocus,
+      `${rel}:${idx + 1} forbids window focus outside the explicitly foreground Task`,
     );
     if (/active\s*:\s*true/.test(line)) {
       const allowed = rel === "extension/background.js" && (/if\s*\(\s*bringToFront\s*\)/.test(lines[idx - 1] || "") || /popup_jump_tab/.test(lines.slice(Math.max(0, idx - 3), idx + 1).join("\n")));

@@ -4083,7 +4083,7 @@
     });
   }
 
-  async function submitPrompt(prompt, mode) {
+  async function submitPrompt(prompt, mode, foregroundTask) {
     const gate = inspectSession();
     if (
       gate.status === "needs_login" ||
@@ -4390,6 +4390,29 @@
         .length;
     };
     const initialStreamRequests = isLiveGeminiHost ? countStreamGenerateRequests() : 0;
+    let foregroundEvidence = () => undefined;
+    if (foregroundTask === true) {
+      // A rendering lease can override the JavaScript property on this document.
+      const nativeHidden = Object.getOwnPropertyDescriptor(Document.prototype, "hidden")?.get;
+      if (nativeHidden?.call(document) !== false || !document.hasFocus()) {
+        throw new Error("FOREGROUND_TASK_NOT_VISIBLE: Task document is not visibly focused before send.");
+      }
+      const scope = composer.closest("input-area-v2, input-container, #composer-area");
+      const card = scope && queryFirstVisible(SELECTORS.uploadPreview, scope);
+      const box = sendBtn.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      const host = sendBtn.closest("gem-icon-button.send-button");
+      const target = hit && (hit === sendBtn || sendBtn.contains(hit)) ? "button"
+        : host && hit === host ? "host" : null;
+      if (!target) {
+        throw new Error("FOREGROUND_TASK_SEND_TARGET: The send control does not own its center point; no send dispatched.");
+      }
+      const yn = (value) => value ? "yes" : "no";
+      foregroundEvidence = () => {
+        const banner = findVisibleBannerText();
+        return `[foreground=visible card=${yn(card)} hit=${target} requestTiming=${countStreamGenerateRequests() > initialStreamRequests ? "seen" : "unobserved"} user=${yn(readTurnElements(SELECTORS.userQuery).length > beforeProbe.userCount)} reply=${yn(readTurnElements(SELECTORS.modelResponse).length > beforeProbe.responseCount)} stop=${yn(hasAnyVisible(SELECTORS.stopButton))} pageError=${yn(banner && banner !== beforeProbe.bannerText)}]`;
+      };
+    }
     const hasMainEnterHook =
       document.documentElement?.getAttribute?.("data-gemini-mcp-hook-ready") === "1";
 
@@ -4458,6 +4481,7 @@
           prevResponseCount: beforeProbe.responseCount,
           prevLastResponseHtmlLength: beforeProbe.lastHtmlLength,
           submissionUnconfirmed: true,
+          ...(foregroundTask === true ? { foregroundEvidence: foregroundEvidence() } : {}),
           submissionObservation: {
             dispatch: enterFallbackFired ? "enter" : clickDispatched ? "click" : "pointer",
             streamTimingDelta: countStreamGenerateRequests() - initialStreamRequests,
@@ -4481,6 +4505,7 @@
 
     // Keep delayed submissions pollable under the server's existing job lease.
     return {
+      ...(foregroundTask === true ? { foregroundEvidence: foregroundEvidence() } : {}),
       prevUserCount: beforeProbe.userCount,
       prevResponseCount: beforeProbe.responseCount,
       prevLastResponseHtmlLength: beforeProbe.lastHtmlLength,
@@ -4625,7 +4650,7 @@
         }
         case "submit_prompt":
           try {
-            return await submitPrompt(message.prompt || "", message.mode);
+            return await submitPrompt(message.prompt || "", message.mode, message.foregroundTask);
           } finally {
             if (
               message.__claimManagedTab ||

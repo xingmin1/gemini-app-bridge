@@ -171,6 +171,7 @@ async function createContentHarness(opts: {
   url?: string;
   onRuntimeMessage?: (msg: any, cb: (r: any) => void) => void;
   onDocumentDispatchEvent?: (evt: any) => void;
+  foreground?: { hit: () => MockElement | null; focused: boolean };
   execCommand?: (cmd: string, showUi?: boolean, val?: string) => boolean;
   getResourceEntries?: () => Array<{
     name: string;
@@ -204,8 +205,10 @@ async function createContentHarness(opts: {
 
   let onMessage!: (msg: unknown, sender: unknown, reply: (res: unknown) => void) => boolean;
   const context = vm.createContext({
+    Document: class { get hidden() { return !opts.foreground?.focused; } },
     document: {
       body,
+      ...(opts.foreground ? { hasFocus: () => opts.foreground!.focused, elementFromPoint: opts.foreground.hit } : {}),
       documentElement: docEl,
       hidden: true,
       readyState: "complete",
@@ -371,6 +374,7 @@ function createBackgroundHarness(
       },
       windows: {
         getAll: async () => [{ id: 1, state: "normal" }],
+        update: async (id: number, patch: { focused?: boolean }) => ({ id, ...patch }),
       },
       tabs: {
         onRemoved: noListener,
@@ -5215,15 +5219,21 @@ it.each([
     uploadAt: 2_500, fails: false, uploadError: "UPLOAD_NOT_READY", streamEntries: 0, responseStatus: 413 },
   { scenario: "visible upload failure after preview never sends",
     uploadAt: 2_500, fails: true, uploadError: "UPLOAD_FAILED", streamEntries: 0 },
-])("handles Task across upload, content, background and driver: $scenario", async ({ uploadAt, fails, uploadError, streamEntries, responseStatus }) => {
+  { scenario: "the expressly foreground Task selects its own tab and reports the observed send",
+    uploadAt: 2_500, fails: false, uploadError: null, streamEntries: 1, responseStatus: 200, foreground: "clear" },
+  { scenario: "the foreground Task never targets an unrelated element covering Send",
+    uploadAt: 2_500, fails: false, uploadError: null, streamEntries: 0, responseStatus: 200, foreground: "covered" },
+])("handles Task across upload, content, background and driver: $scenario", async ({ uploadAt, fails, uploadError, streamEntries, responseStatus, foreground }) => {
   const events: string[] = [];
   const resources: { name: string; responseStatus?: number }[] = [];
   let fileDispatches = 0;
   let uploadStarted = 0;
   let observedUpload = false;
+  let hit: MockElement | null = null;
   const h = await createContentHarness({
     url: "https://gemini.google.com/app",
     getResourceEntries: () => resources,
+    ...(foreground ? { foreground: { hit: () => hit, focused: true } } : {}),
     onDocumentDispatchEvent: (evt) => events.push(evt.type),
   });
   h.docEl.setAttribute("data-gemini-mcp-hook-ready", "1");
@@ -5263,6 +5273,7 @@ it.each([
     }
     done({ ok: true });
   });
+  hit = foreground === "covered" ? area : button;
   button.clickHandler = () => {
     if (streamEntries) resources.push({ name: "https://gemini.google.com/example/StreamGenerate" });
   };
@@ -5296,7 +5307,9 @@ it.each([
     connectionMode: "extension",
     config: cfg,
     isConnected: () => true,
-    ensureReady: async () => {},
+    ensureReady: foreground ? extension.ensureReady.bind(extension) : async () => {},
+    supportsTabSlots: () => Boolean(foreground),
+    runInTabSlot: extension.runInTabSlot.bind(extension),
     inspectSession: async () => ready,
     startNewChat: started,
     setChatMode: async () => ({ mode: "task", verified: true }),
@@ -5307,7 +5320,16 @@ it.each([
     extractRawTurn: async () => ({ cleanedHtml: "<p>Late reply</p>", plainText: "Late reply", codeBlocks: [] }),
   } as unknown as GeminiDriver, new SessionStore(path.join(dir, "sessions.json")));
   try {
-    const ask = manager.submitAsk({ prompt: "Synthetic Task", mode: "task", model: "Helium", files: [upload], keepInHistory: true });
+    const ask = manager.submitAsk({ prompt: "Synthetic Task", mode: "task", model: "Helium", files: [upload], keepInHistory: true,
+      ...(foreground ? { foregroundTask: true, newChat: true } : {}) });
+    if (foreground === "covered") {
+      await expect(ask).rejects.toThrow("FOREGROUND_TASK_SEND_TARGET");
+      expect(bg.tabCreateCalls).toMatchObject([{ active: true }]);
+      expect(fileDispatches).toBe(1);
+      expect(button.click).not.toHaveBeenCalled();
+      expect(events).not.toContain("__gemini_mcp_press_enter");
+      return;
+    }
     if (uploadError) {
       await expect(ask).rejects.toThrow(uploadError);
       expect(fileDispatches).toBe(1);
@@ -5322,6 +5344,12 @@ it.each([
     expect(fileDispatches).toBe(1);
     expect(asked).toMatchObject({ ok: true, handedOffToAsync: true, note: expect.stringContaining("SUBMISSION_UNCONFIRMED"), job: { status: "running" } });
     expect(asked.note).toContain(`[dispatch=click, streamTimingDelta=${streamEntries}]`);
+    if (foreground) {
+      expect(bg.tabCreateCalls).toMatchObject([{ active: true }]);
+      expect(asked.note).toContain("[foreground=visible card=yes hit=button requestTiming=seen user=no reply=no stop=no pageError=no]");
+      await bg.context.handleRpcMethod("close_managed_tab", { tabSlot: asked.job!.jobId });
+      expect(bg.tabsMap.size).toBe(1);
+    }
     const id = asked.job!.jobId;
     expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({ jobId: id, status: "running" });
     new MockElement(["user-query"], "Synthetic Task", {}, h.body, "USER-QUERY");

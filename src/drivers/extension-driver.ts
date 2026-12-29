@@ -476,9 +476,9 @@ export class ExtensionDriver implements GeminiDriver {
     });
   }
 
-  async submitPrompt(prompt: string, mode?: GeminiChatMode): Promise<SubmitPromptResult> {
+  async submitPrompt(prompt: string, mode?: GeminiChatMode, foregroundTask?: boolean): Promise<SubmitPromptResult> {
     return this.withDomLock(async () => {
-      const res = await this.callSlotRpc<SubmitPromptResult>("submit_prompt", { prompt, ...(mode ? { mode } : {}) });
+      const res = await this.callSlotRpc<SubmitPromptResult>("submit_prompt", { prompt, ...(mode ? { mode } : {}), ...(foregroundTask ? { foregroundTask } : {}) });
       return {
         prevUserCount: res.prevUserCount ?? 0,
         prevResponseCount: res.prevResponseCount ?? 0,
@@ -486,6 +486,7 @@ export class ExtensionDriver implements GeminiDriver {
         ...(res.submissionUnconfirmed === true
           ? { submissionUnconfirmed: true, submissionObservation: res.submissionObservation }
           : {}),
+        ...(res.foregroundEvidence ? { foregroundEvidence: res.foregroundEvidence } : {}),
         ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
       };
     });
