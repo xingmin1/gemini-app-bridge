@@ -2,9 +2,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { canonicalizePath } from "../config.js";
 import type {
+  ExtractedArtifactRaw,
   ExtractedImageRaw,
+  FailedDownloadArtifact,
   FailedImageArtifact,
   PreparedUploadFile,
+  SavedDownloadArtifact,
   SavedImageArtifact,
 } from "../types.js";
 
@@ -12,6 +15,8 @@ export const MAX_SINGLE_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MiB (fits safely in
 export const MAX_TOTAL_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MiB total (~13.3 MiB base64)
 export const MAX_SINGLE_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MiB
 export const MAX_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB total
+export const MAX_SINGLE_ARTIFACT_BYTES = 8 * 1024 * 1024; // 8 MiB per downloaded sandbox artifact
+export const MAX_TOTAL_ARTIFACT_BYTES = 10 * 1024 * 1024; // 10 MiB combined per turn
 
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 
@@ -492,6 +497,198 @@ export async function saveGeneratedImages(
       width: img.width,
       height: img.height,
       ...(img.alt ? { alt: img.alt } : {}),
+    });
+  }
+
+  return { saved, failed };
+}
+
+const MIME_TO_ARTIFACT_EXT: Record<string, string> = {
+  "application/pdf": ".pdf",
+  "application/zip": ".zip",
+  "application/gzip": ".gz",
+  "application/x-tar": ".tar",
+  "application/json": ".json",
+  "application/xml": ".xml",
+  "application/x-tex": ".tex",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/msword": ".doc",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "application/vnd.ms-excel": ".xls",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+  "application/vnd.ms-powerpoint": ".ppt",
+  "text/markdown": ".md",
+  "text/plain": ".txt",
+  "text/csv": ".csv",
+  "text/tab-separated-values": ".tsv",
+  "text/html": ".html",
+  "text/css": ".css",
+  "text/javascript": ".js",
+  "text/x-python": ".py",
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/svg+xml": ".svg",
+  "audio/mpeg": ".mp3",
+  "audio/wav": ".wav",
+  "video/mp4": ".mp4",
+};
+
+export function sanitizeArtifactFilename(
+  rawName: string | undefined,
+  mimeType: string | undefined,
+  fallbackIndex: number,
+): string {
+  const normalizedSlashes = String(rawName || "").replace(/\\/g, "/");
+  const lastSegment = normalizedSlashes.split("/").filter(Boolean).pop() || "";
+  let cleaned = lastSegment
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+/, "_");
+
+  if (!cleaned || cleaned === "_" || cleaned === "." || cleaned === "..") {
+    cleaned = `artifact-${fallbackIndex}`;
+  }
+
+  const parsed = path.parse(cleaned);
+  let stem = parsed.name.replace(/\.+$/, "").trim() || `artifact-${fallbackIndex}`;
+  let ext = parsed.ext.replace(/[^a-zA-Z0-9.]/g, "").slice(0, 16).toLowerCase();
+
+  if (WINDOWS_RESERVED_NAME_RE.test(stem)) {
+    stem = `_${stem}`;
+  }
+  if (!ext) {
+    const cleanMime = String(mimeType || "").split(";")[0].trim().toLowerCase();
+    ext = MIME_TO_ARTIFACT_EXT[cleanMime] || ".bin";
+  }
+
+  const maxStemLen = Math.max(12, 120 - ext.length);
+  if (stem.length > maxStemLen) {
+    stem = stem.slice(0, maxStemLen);
+  }
+  return `${stem}${ext}`;
+}
+
+export async function saveDownloadedArtifacts(
+  artifacts: readonly ExtractedArtifactRaw[],
+  rawDir: string,
+  jobId: string,
+  options: { outputRoot?: string } = {},
+): Promise<{ saved: SavedDownloadArtifact[]; failed: FailedDownloadArtifact[] }> {
+  const safeDir = validateSafeOutputPath(rawDir, {
+    outputRoot: options.outputRoot,
+    isDirectory: true,
+  });
+
+  await fs.mkdir(safeDir, { recursive: true });
+  const slug = sanitizeFileSlug(jobId);
+
+  const saved: SavedDownloadArtifact[] = [];
+  const failed: FailedDownloadArtifact[] = [];
+  let totalBytes = 0;
+
+  for (let i = 0; i < artifacts.length; i++) {
+    const art = artifacts[i];
+    const displayName = art?.name || `${slug}-artifact-${i + 1}`;
+    if (!art?.base64) {
+      failed.push({
+        name: displayName,
+        ...(art?.url ? { url: art.url } : {}),
+        reason: art?.extractionError || "missing_artifact_bytes",
+      });
+      continue;
+    }
+
+    let buf: Buffer;
+    try {
+      buf = Buffer.from(art.base64, "base64");
+    } catch {
+      failed.push({
+        name: displayName,
+        ...(art.url ? { url: art.url } : {}),
+        reason: "invalid_base64_payload",
+      });
+      continue;
+    }
+
+    if (buf.byteLength === 0) {
+      failed.push({
+        name: displayName,
+        ...(art.url ? { url: art.url } : {}),
+        reason: "empty_artifact_payload",
+      });
+      continue;
+    }
+    if (buf.byteLength > MAX_SINGLE_ARTIFACT_BYTES) {
+      failed.push({
+        name: displayName,
+        ...(art.url ? { url: art.url } : {}),
+        reason: "exceeds_single_artifact_limit",
+      });
+      continue;
+    }
+    if (totalBytes + buf.byteLength > MAX_TOTAL_ARTIFACT_BYTES) {
+      failed.push({
+        name: displayName,
+        ...(art.url ? { url: art.url } : {}),
+        reason: "exceeds_total_artifact_limit",
+      });
+      continue;
+    }
+
+    const cleanMime =
+      String(art.mimeType || "").split(";")[0].trim().toLowerCase() ||
+      guessMimeType(displayName);
+    const safeName = sanitizeArtifactFilename(art.name, cleanMime, i + 1);
+    const parsedName = path.parse(safeName);
+
+    let filePath = "";
+    let written = false;
+    for (let suffix = 0; suffix < 100; suffix++) {
+      const candidateName =
+        suffix === 0 ? safeName : `${parsedName.name}-${suffix}${parsedName.ext}`;
+      const candidate = path.resolve(safeDir, candidateName);
+      if (path.dirname(candidate) !== safeDir) {
+        failed.push({
+          name: displayName,
+          ...(art.url ? { url: art.url } : {}),
+          reason: "path_traversal_rejected",
+        });
+        written = false;
+        break;
+      }
+      try {
+        await fs.writeFile(candidate, buf, { flag: "wx" });
+        filePath = candidate;
+        written = true;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+          throw err;
+        }
+      }
+    }
+
+    if (!written) {
+      if (!failed.some((f) => f.name === displayName && f.reason === "path_traversal_rejected")) {
+        failed.push({
+          name: displayName,
+          ...(art.url ? { url: art.url } : {}),
+          reason: "could_not_allocate_unique_filename",
+        });
+      }
+      continue;
+    }
+
+    totalBytes += buf.byteLength;
+    saved.push({
+      name: path.basename(filePath),
+      path: filePath,
+      bytes: buf.byteLength,
+      mimeType: cleanMime || "application/octet-stream",
+      ...(art.source ? { source: art.source } : {}),
     });
   }
 

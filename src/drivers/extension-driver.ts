@@ -9,6 +9,7 @@ import type {
   ConnectionMode,
   ConversationSummary,
   GemSummary,
+  GeminiChatMode,
   GeminiFeature,
   ModelOption,
   PreparedUploadFile,
@@ -212,6 +213,7 @@ export class ExtensionDriver implements GeminiDriver {
   async startNewChat(opts?: {
     temporary?: boolean;
     authUser?: string;
+    mode?: GeminiChatMode;
   }): Promise<{ temporaryActive: boolean; gateSnapshot?: SessionSnapshot }> {
     return this.withDomLock(async () => {
       const res = await this.callSlotRpc<{
@@ -220,6 +222,7 @@ export class ExtensionDriver implements GeminiDriver {
       }>("start_new_chat", {
         temporary: Boolean(opts?.temporary),
         authUser: opts?.authUser ?? this.config.authUser,
+        ...(opts?.mode ? { mode: opts.mode } : {}),
       });
       return {
         temporaryActive: Boolean(res.temporaryActive),
@@ -411,6 +414,50 @@ export class ExtensionDriver implements GeminiDriver {
     });
   }
 
+  async setChatMode(mode: GeminiChatMode): Promise<{
+    mode: GeminiChatMode;
+    verified: boolean;
+    matchedLabel?: string;
+    alreadyActive?: boolean;
+    gateSnapshot?: SessionSnapshot;
+  }> {
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<{
+        mode?: GeminiChatMode;
+        verified?: boolean;
+        matchedLabel?: string;
+        alreadyActive?: boolean;
+        gateSnapshot?: SessionSnapshot;
+      }>("set_chat_mode", { mode }, 20_000);
+      return {
+        mode: res.mode ?? mode,
+        verified: Boolean(res.verified),
+        ...(res.matchedLabel ? { matchedLabel: res.matchedLabel } : {}),
+        ...(res.alreadyActive ? { alreadyActive: true } : {}),
+        ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+      };
+    });
+  }
+
+  async handleTaskApproval(action: "allow_once" | "deny"): Promise<{
+    acted: boolean;
+    buttonLabel?: string;
+    gateSnapshot?: SessionSnapshot;
+  }> {
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<{
+        acted?: boolean;
+        buttonLabel?: string;
+        gateSnapshot?: SessionSnapshot;
+      }>("handle_task_approval", { decision: action }, 15_000);
+      return {
+        acted: Boolean(res.acted),
+        ...(res.buttonLabel ? { buttonLabel: res.buttonLabel } : {}),
+        ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+      };
+    });
+  }
+
   async uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }> {
     if (files.length === 0) return {};
     return this.withDomLock(async () => {
@@ -504,7 +551,7 @@ export class ExtensionDriver implements GeminiDriver {
 
   async extractRawTurn(
     index: number,
-    opts: { includeThoughts: boolean; extractImages: boolean },
+    opts: { includeThoughts: boolean; extractImages: boolean; extractArtifacts?: boolean },
   ): Promise<RawDomResponseExtraction> {
     return this.callSlotRpc<RawDomResponseExtraction>(
       "extract_raw_turn",
@@ -512,8 +559,9 @@ export class ExtensionDriver implements GeminiDriver {
         index,
         includeThoughts: opts.includeThoughts,
         extractImages: opts.extractImages,
+        ...(opts.extractArtifacts ? { extractArtifacts: true } : {}),
       },
-      45_000,
+      opts.extractArtifacts ? 60_000 : 45_000,
     );
   }
 
@@ -662,7 +710,7 @@ export class ExtensionDriver implements GeminiDriver {
     const timeoutMs =
       opts.timeoutMs ??
       (feature === "deep_research"
-        ? 600_000
+        ? 2_700_000
         : isCarbon
           ? 420_000
           : feature === "create_image"

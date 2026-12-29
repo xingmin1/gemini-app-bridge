@@ -695,13 +695,16 @@
         }
       }
       const useCtrl = forceCtrl || rawText.includes("\n");
+      const isMac =
+        typeof navigator !== "undefined" &&
+        /mac/i.test(`${navigator.platform || ""} ${navigator.userAgent || ""}`);
       const evInit = {
         key: "Enter",
         code: "Enter",
         keyCode: 13,
         which: 13,
-        ctrlKey: useCtrl,
-        metaKey: useCtrl,
+        ctrlKey: useCtrl && !isMac,
+        metaKey: useCtrl && isMac,
         bubbles: true,
         cancelable: true,
         composed: true,

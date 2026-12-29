@@ -21,7 +21,7 @@ const SEND_MESSAGE_INPUT = {
   model: z.string().min(1).optional().describe("Model label/substring."),
   waitForCompletion: z.boolean().default(true).describe("Wait for completion."),
   includeThoughts: z.boolean().default(false).describe("Include thoughts."),
-  timeoutMs: z.number().int().min(5_000).max(600_000).default(180_000).describe("Timeout ms."),
+  timeoutMs: z.number().int().min(5_000).max(7_200_000).default(180_000).describe("Timeout ms (up to 7200s)."),
 };
 
 const STOP_GENERATION_INPUT = {

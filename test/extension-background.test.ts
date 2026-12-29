@@ -975,7 +975,7 @@ it("handles fast_delete_conversations normalization, XSRF retry, wrb.fr null suc
   expect(delReq.some((r) => decodeURIComponent(r.body).includes("c_convA"))).toBe(true);
   expect(delReq.some((r) => decodeURIComponent(r.body).includes("c_convB"))).toBe(true);
 
-  // 2. Stream timeout/abort after partial text preserves partial content while still cleaning up temporary CID
+  // 2. Stream timeout/abort after partial text preserves partial content AND preserves remote CID (never auto-delete on timeout)
   const partialRes = (await vm.runInContext(
     `handleRpcMethod("fast_generate", { prompt: "abort test", temporary: true, timeoutMs: 10000 });`,
     context,
@@ -983,7 +983,7 @@ it("handles fast_delete_conversations normalization, XSRF retry, wrb.fr null suc
   expect(partialRes.text).toBe("partial");
   expect(partialRes.partial).toBe(true);
   expect(partialRes.partialTimeoutReason).toMatch(/FAST_TIMEOUT:/);
-  expect(calls.some((c) => c.url.includes("rpcids=GzXR5e") && decodeURIComponent(c.body).includes("c_aborted123"))).toBe(true);
+  expect(calls.some((c) => c.url.includes("rpcids=GzXR5e") && decodeURIComponent(c.body).includes("c_aborted123"))).toBe(false);
 });
 
 it("fast_list_conversations uses unpartitioned recent filter (field 10) and paginates cursors without corrupting pinned flags", async () => {
@@ -2428,12 +2428,61 @@ it("v2.12: resolves ManagedSkill to skillSpec, predefined Gem to gemId, and rout
       };
     },
   );
+  const setFeature = vi.fn(async () => ({}));
   const manager = new JobManager(
     {
       connectionMode: "extension",
-      config: { appUrl: "https://gemini.google.com/app", quiescenceMs: 100 },
+      config: { appUrl: "https://gemini.google.com/app", quiescenceMs: 50 },
       listGems,
       fastGenerate,
+      ensureReady: vi.fn(async () => {}),
+      inspectSession: vi.fn(async () => ({
+        status: "ready" as const,
+        url: "https://gemini.google.com/app/dr_v212_1",
+        conversationId: "dr_v212_1",
+        title: "Deep Research",
+        currentModel: "4 Neon",
+        temporaryActive: false,
+        connectionMode: "extension" as const,
+      })),
+      startNewChat: vi.fn(async () => ({ temporaryActive: false })),
+      setFeature,
+      submitPrompt: vi.fn(async () => ({
+        prevUserCount: 0,
+        prevResponseCount: 0,
+        prevLastResponseHtmlLength: 0,
+      })),
+      pollTurnState: vi.fn(async () => ({
+        session: {
+          status: "ready" as const,
+          url: "https://gemini.google.com/app/dr_v212_1",
+          conversationId: "dr_v212_1",
+          title: "Deep Research",
+          currentModel: "4 Neon",
+          temporaryActive: false,
+          connectionMode: "extension" as const,
+        },
+        probe: {
+          userCount: 1,
+          responseCount: 1,
+          stopVisible: false,
+          busyVisible: false,
+          actionBarVisible: true,
+          researchPlanVisible: false,
+          lastHtmlLength: 600,
+          lastHtmlHash: "drhash01",
+          lastHtmlNonEmpty: true,
+          bannerText: null,
+          quotaLimited: false,
+          quietElapsedMs: 200,
+        },
+      })),
+      extractRawTurn: vi.fn(async () => ({
+        cleanedHtml: "<p>" + "Detailed Deep Research Report body. ".repeat(20) + "</p>",
+        plainText: "Detailed Deep Research Report body. ".repeat(20),
+        codeBlocks: [],
+        sources: [{ title: "Example", url: "https://example.com", domain: "example.com" }],
+      })),
       deleteConversations: vi.fn(async (ids: string[]) => ({ deleted: ids, failed: [] })),
     } as unknown as GeminiDriver,
     store,
@@ -2466,15 +2515,17 @@ it("v2.12: resolves ManagedSkill to skillSpec, predefined Gem to gemId, and rout
     expect(receivedCalls[1]?.skillSpec).toBeUndefined();
     expect(listGems).toHaveBeenCalledTimes(1);
 
-    // 3) Legacy deep_research routes transparently to zero-tab fastGenerate(default) with includeSources enabled
+    // 3) True deep_research stays feature='deep_research' on DOM Deep Research flow (never downgraded to default)
     const res3 = await manager.submitAsk({
       prompt: "Research topic",
       feature: "deep_research",
+      includeSources: true,
       wait: true,
     });
     expect(res3.ok).toBe(true);
-    expect(res3.job?.transport).toBe("fast_rpc");
-    expect(receivedCalls[2]?.feature).toBeUndefined();
+    expect(res3.job?.feature).toBe("deep_research");
+    expect(setFeature).toHaveBeenCalledWith("deep_research");
+    expect(receivedCalls).toHaveLength(2);
     expect(res3.job?.response?.sources?.length).toBe(1);
   } finally {
     manager.dispose();

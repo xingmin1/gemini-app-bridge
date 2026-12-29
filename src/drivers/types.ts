@@ -5,6 +5,7 @@ import type {
   ConversationSummary,
   ExtractedImageRaw,
   GemSummary,
+  GeminiChatMode,
   GeminiFeature,
   ModelOption,
   MountedSkillSpec,
@@ -96,6 +97,14 @@ export interface FastConversationTurn {
   sources?: SourceLink[];
   canvas?: CanvasArtifact;
   researchPlan?: FastResearchPlan;
+  artifacts?: Array<{
+    artifactId?: string;
+    kind?: string;
+    title?: string;
+    text?: string;
+    language?: string;
+    sources?: SourceLink[];
+  }>;
   rid?: string | null;
   rcid?: string | null;
 }
@@ -205,6 +214,7 @@ export interface GeminiDriver {
   startNewChat(opts?: {
     temporary?: boolean;
     authUser?: string;
+    mode?: GeminiChatMode;
   }): Promise<{ temporaryActive: boolean; gateSnapshot?: SessionSnapshot }>;
   openConversation(
     idOrUrl: string,
@@ -226,6 +236,18 @@ export interface GeminiDriver {
     gateSnapshot?: SessionSnapshot;
   }>;
   setFeature(feature: GeminiFeature): Promise<{ gateSnapshot?: SessionSnapshot }>;
+  setChatMode?(mode: GeminiChatMode): Promise<{
+    mode: GeminiChatMode;
+    verified: boolean;
+    matchedLabel?: string;
+    alreadyActive?: boolean;
+    gateSnapshot?: SessionSnapshot;
+  }>;
+  handleTaskApproval?(action: "allow_once" | "deny"): Promise<{
+    acted: boolean;
+    buttonLabel?: string;
+    gateSnapshot?: SessionSnapshot;
+  }>;
 
   uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }>;
   submitPrompt(prompt: string): Promise<SubmitPromptResult>;
@@ -236,7 +258,7 @@ export interface GeminiDriver {
   pollTurnState(): Promise<{ session: SessionSnapshot; probe?: StreamProbe }>;
   extractRawTurn(
     index: number,
-    opts: { includeThoughts: boolean; extractImages: boolean },
+    opts: { includeThoughts: boolean; extractImages: boolean; extractArtifacts?: boolean },
   ): Promise<RawDomResponseExtraction>;
   extractRawConversation(opts: {
     lastNTurns: number;

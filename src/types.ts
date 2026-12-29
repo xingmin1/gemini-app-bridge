@@ -2,6 +2,7 @@ export type SessionStatus =
   | "ready"
   | "generating"
   | "awaiting_research_plan"
+  | "awaiting_task_approval"
   | "quota_limited"
   | "needs_login"
   | "needs_human_verification"
@@ -16,6 +17,10 @@ export type BrowserChannel = "chrome" | "msedge" | "chromium";
 
 export type GeminiFeature = "default" | "deep_research" | "create_image" | "canvas";
 
+export type GeminiChatMode = "chat" | "task";
+
+export type TaskApprovalMode = "report_only" | "auto_allow_once";
+
 export type IsolationMode = "temporary" | "session";
 
 export interface SessionSnapshot {
@@ -25,6 +30,9 @@ export interface SessionSnapshot {
   title: string | null;
   currentModel: string | null;
   connectionMode: ConnectionMode;
+  chatMode?: GeminiChatMode;
+  taskGoalStatus?: string;
+  taskStepCount?: number;
   temporaryActive?: boolean;
   isolatedTabId?: number;
   isolatedTabOpen?: boolean;
@@ -74,6 +82,30 @@ export interface FailedImageArtifact {
   reason: string;
 }
 
+export interface ExtractedArtifactRaw {
+  name: string;
+  url?: string;
+  mimeType?: string;
+  base64?: string;
+  bytes?: number;
+  source?: "sandbox" | "link" | "card" | "blob" | "data_url" | "code_block" | "image" | "canvas";
+  extractionError?: string;
+}
+
+export interface SavedDownloadArtifact {
+  name: string;
+  path: string;
+  bytes: number;
+  mimeType: string;
+  source?: string;
+}
+
+export interface FailedDownloadArtifact {
+  name: string;
+  url?: string;
+  reason: string;
+}
+
 export interface RawDomResponseExtraction {
   cleanedHtml: string;
   plainText: string;
@@ -82,6 +114,7 @@ export interface RawDomResponseExtraction {
   sources?: SourceLink[];
   canvas?: CanvasArtifact;
   images?: ExtractedImageRaw[];
+  artifacts?: ExtractedArtifactRaw[];
 }
 
 export interface ExtractedResponse {
@@ -92,6 +125,7 @@ export interface ExtractedResponse {
   sources: SourceLink[];
   canvas?: CanvasArtifact;
   images: ExtractedImageRaw[];
+  artifacts?: ExtractedArtifactRaw[];
 }
 
 export interface SendMessageResponse extends ExtractedResponse {
@@ -232,6 +266,11 @@ export interface StreamProbe {
   busyVisible: boolean;
   actionBarVisible: boolean;
   researchPlanVisible: boolean;
+  taskApprovalVisible?: boolean;
+  taskApprovalPrompt?: string | null;
+  taskApprovalButtons?: string[];
+  taskGoalStatus?: string | null;
+  taskStepCount?: number;
   lastHtmlLength: number;
   lastHtmlHash: string;
   lastHtmlNonEmpty: boolean;

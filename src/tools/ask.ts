@@ -11,10 +11,14 @@ import { isPoolImage } from "../core/image-pool.js";
 
 const ASK_INPUT = {
   prompt: z.string().min(1).describe("Prompt to send."),
+  mode: z
+    .enum(["chat", "task"])
+    .default("chat")
+    .describe("Execution mode: 'chat' (default, zero-tab fast RPC) or 'task' (/app Chat|Task cloud Debian 12 sandbox mode in isolated background tab)."),
   feature: z
     .enum(["default", "deep_research", "create_image", "canvas"])
     .default("default")
-    .describe("Feature mode: use 'default' (+ includeSources=true) for Gemini 4 native multi-step search/research, 'create_image' (+ downloadImagesDir) for image generation, or 'canvas'. Legacy 'deep_research' auto-routes to zero-tab native search reasoning unless researchPlanAction='pause'."),
+    .describe("Feature mode: 'default' for standard zero-tab chat/search, 'deep_research' for true Gemini Deep Research (research plan -> cloud research -> immersive report; 45m default timeout), 'create_image' (+ downloadImagesDir), or 'canvas'."),
   isolation: z
     .enum(["temporary", "session"])
     .optional()
@@ -97,6 +101,15 @@ const ASK_INPUT = {
     .min(1)
     .optional()
     .describe("Save generated image files (PNG/JPEG/WEBP) to this local directory (required to persist create_image outputs)."),
+  downloadArtifactsDir: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Save cloud sandbox downloadable file artifacts (PDF/DOCX/XLSX/PPTX/ZIP/code/images) to this local directory with safe filename validation."),
+  taskApproval: z
+    .enum(["report_only", "auto_allow_once"])
+    .default("report_only")
+    .describe("Safety gate for Gemini Task 154/Allow confirmation cards: 'report_only' (default, returns awaitingTaskApproval=true / TASK_APPROVAL_REQUIRED) or 'auto_allow_once' (explicitly clicks Allow once)."),
   includeImagesInline: z
     .boolean()
     .default(false)
@@ -112,9 +125,9 @@ const ASK_INPUT = {
     .number()
     .int()
     .min(5_000)
-    .max(900_000)
+    .max(7_200_000)
     .optional()
-    .describe("Exact timeout in ms (default 300s Neon; 180s Hydrogen/create_image; 420s Carbon in Ultra mode; 360s/600s deep_research)."),
+    .describe("Exact timeout in ms (up to 7200s / 2h; defaults: 2700s deep_research, 1800s task, 420s Carbon, 300s Neon, 180s Hydrogen/create_image)."),
 };
 
 const POLL_INPUT = {
@@ -130,9 +143,9 @@ const POLL_INPUT = {
     .optional()
     .describe("Optional batch of jobIds to poll concurrently in one call (waits up to waitMs for the first to finish and returns all snapshots)."),
   action: z
-    .enum(["poll", "confirm_research_plan", "cancel"])
+    .enum(["poll", "confirm_research_plan", "approve_task_once", "cancel"])
     .default("poll")
-    .describe("poll, confirm_research_plan, or cancel."),
+    .describe("poll, confirm_research_plan, approve_task_once, or cancel."),
   cancel: z
     .boolean()
     .optional()
@@ -141,9 +154,9 @@ const POLL_INPUT = {
     .number()
     .int()
     .min(0)
-    .max(120_000)
+    .max(300_000)
     .default(0)
-    .describe("Bounded wait ms (0 = immediate snapshot; prefer 0 when polling multiple jobs concurrently)."),
+    .describe("Bounded wait ms (0..300000; 0 = immediate snapshot; prefer 0 when polling multiple jobs concurrently)."),
   maxResponseChars: z
     .number()
     .int()
@@ -220,7 +233,7 @@ export function registerAskTools(
     },
     async (args, extra) => {
       try {
-        if (pool && isPoolImage(args)) return okToolResult(await pool.submit(args));
+        if (pool && args.mode !== "task" && isPoolImage(args)) return okToolResult(await pool.submit(args));
         const progressToken = extra?._meta?.progressToken;
         let progressStep = 0;
         const onProgress =
@@ -332,7 +345,9 @@ export function registerAskTools(
           });
         }
         if (pool && jobId?.startsWith("img_")) {
-          if (effectiveAction === "confirm_research_plan") return errorToolResult("Not a research job");
+          if (effectiveAction === "confirm_research_plan" || effectiveAction === "approve_task_once") {
+            return errorToolResult("Not a research or task job");
+          }
           const job = await pool.poll(jobId, waitMs, effectiveAction === "cancel");
           return okToolResult({ ok: ["running", "completed"].includes(job.status), job });
         }

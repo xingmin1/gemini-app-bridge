@@ -88,7 +88,8 @@ const BATCH_EXEC_MODEL_HEADER =
   "[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]";
 const FAST_ARTIFACTS_URL_RE =
   /!?\[[^\]]*\]\(https?:\/\/googleusercontent\.com\/(?:image_generation_content|youtube_content|map_content|search_content|deep_research_confirmation_content|immersive_entry_chip)\/\d+\)|https?:\/\/googleusercontent\.com\/(?:image_generation_content|youtube_content|map_content|search_content|deep_research_confirmation_content|immersive_entry_chip)\/\d+/g;
-const dynamicModelCache = new Map(); // authSlot -> { at, models }
+const dynamicModelCache = new Map(); // authSlot -> { at, result, carbonAvailable }
+const slotCarbonAvailable = new Map(); // authSlot -> boolean
 const DYNAMIC_MODEL_TTL_MS = 10 * 60_000;
 const VERIFICATION_URL_RE =
   /google\.com\/sorry|\/challenge\/|\/recaptcha\/|accounts\.google\.com\/v3\/signin\/challenge/i;
@@ -154,6 +155,381 @@ function isGeminiOrigin(url) {
   } catch {
     return false;
   }
+}
+
+function isGeminiAppRoute(url) {
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === "gemini.google.com" &&
+      /^(?:\/u\/\d+)?\/app(?:\/|$)/i.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedArtifactFetchUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "gemini.google.com" ||
+      host === "content-push.googleapis.com" ||
+      host === "googleusercontent.com" ||
+      host.endsWith(".googleusercontent.com") ||
+      host === "usercontent.google.com" ||
+      host.endsWith(".usercontent.google.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseContentDispositionFilename(header) {
+  if (!header || typeof header !== "string") return "";
+  const utf8Match = header.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ""));
+    } catch {
+      return utf8Match[1].trim().replace(/^["']|["']$/g, "");
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+  return plainMatch?.[1] ? plainMatch[1].trim() : "";
+}
+
+async function fetchArtifactInServiceWorker(rawUrl) {
+  if (!isAllowedArtifactFetchUrl(rawUrl)) {
+    return { ok: false, error: "disallowed_artifact_origin" };
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 25_000) : null;
+  try {
+    const res = await fetch(rawUrl, {
+      method: "GET",
+      credentials: "include",
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}` };
+    }
+    if (res.url && !isAllowedArtifactFetchUrl(res.url)) {
+      return { ok: false, error: "disallowed_artifact_redirect" };
+    }
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength === 0 || buf.byteLength > 8 * 1024 * 1024) {
+      return { ok: false, error: "artifact_size_out_of_bounds" };
+    }
+    const mimeType =
+      (res.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase() ||
+      "application/octet-stream";
+    const filename = parseContentDispositionFilename(res.headers?.get?.("content-disposition") || "");
+    return {
+      ok: true,
+      base64: uint8ArrayToBase64(buf),
+      mimeType,
+      bytes: buf.byteLength,
+      ...(filename ? { filename } : {}),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const MAX_TOTAL_ARTIFACT_BASE64_CHARS = 10 * 1024 * 1024;
+const SANDBOX_DOWNLOAD_URL_RE =
+  /^https:\/\/(?:contribution\.usercontent\.google\.com\/download\b|[a-z0-9-]+\.(?:usercontent\.google\.com|googleusercontent\.com)\/download\b)/i;
+const SANDBOX_NON_DOWNLOAD_URL_RE =
+  /^https:\/\/(?:drive\.google\.com\/viewer\/(?:thumb|upload)\b|fonts\.gstatic\.com\/)/i;
+const SANDBOX_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i;
+const SANDBOX_FILE_TAG_RE = /\[file-tag:\s*([^\]\r\n]{1,200})\]/i;
+
+function guessFilenameFromDownloadUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const paramName =
+      parsed.searchParams.get("filename") ||
+      parsed.searchParams.get("file") ||
+      parsed.searchParams.get("name");
+    if (paramName && paramName.trim()) return paramName.trim();
+  } catch {
+    // ignore
+  }
+  return "";
+}
+
+function isPlausibleSandboxFilename(val) {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 240) return false;
+  if (/[\r\n]/.test(trimmed)) return false;
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("$") || trimmed.startsWith("[file-tag:")) {
+    return false;
+  }
+  return true;
+}
+
+function extractSandboxFilesFromHnvqhbTurn(rawTurn) {
+  if (!Array.isArray(rawTurn)) return [];
+  // rawTurn: [0]=convIdWrap, [1]=parentIds, [2]=reqObj (user uploads - never scan), [3]=resObj (model outputs)
+  const resObj = Array.isArray(rawTurn[3]) ? rawTurn[3] : null;
+  if (!resObj) return [];
+
+  const results = [];
+  const seenUrls = new Set();
+
+  const pushEntry = (url, nameHint, mimeHint) => {
+    if (typeof url !== "string") return;
+    const cleanUrl = url.trim();
+    if (!cleanUrl || seenUrls.has(cleanUrl) || SANDBOX_NON_DOWNLOAD_URL_RE.test(cleanUrl)) return;
+    seenUrls.add(cleanUrl);
+    const name =
+      (isPlausibleSandboxFilename(nameHint) ? nameHint.trim() : "") ||
+      guessFilenameFromDownloadUrl(cleanUrl) ||
+      `sandbox-artifact-${results.length + 1}`;
+    const mimeType =
+      typeof mimeHint === "string" && SANDBOX_MIME_RE.test(mimeHint.trim())
+        ? mimeHint.trim().toLowerCase()
+        : undefined;
+    results.push({
+      name,
+      url: cleanUrl,
+      ...(mimeType ? { mimeType } : {}),
+      source: "sandbox",
+    });
+  };
+
+  const inspectFileDescriptor = (desc, tagNameHint, strictTagContext) => {
+    if (!Array.isArray(desc)) return false;
+    // Live boq_gemini-web-uiserver schema (cand[12][*]["59"] and resObj[12][*][*][*]["36"]):
+    // [null, 3, "result.csv", null, null, "$token...", null, [thumbUrl, downloadUrl, uploadUrl], ..., "text/csv"]
+    let urlList = null;
+    for (let i = 0; i < desc.length; i++) {
+      const item = desc[i];
+      if (
+        Array.isArray(item) &&
+        item.length > 0 &&
+        item.some(
+          (u) =>
+            typeof u === "string" &&
+            (SANDBOX_DOWNLOAD_URL_RE.test(u) ||
+              (strictTagContext && /^https?:\/\//i.test(u) && !SANDBOX_NON_DOWNLOAD_URL_RE.test(u))),
+        )
+      ) {
+        urlList = item;
+        break;
+      }
+    }
+    if (!urlList) return false;
+    const downloadUrl =
+      urlList.find((u) => typeof u === "string" && SANDBOX_DOWNLOAD_URL_RE.test(u)) ||
+      (strictTagContext
+        ? urlList.find(
+            (u) => typeof u === "string" && /^https?:\/\//i.test(u) && !SANDBOX_NON_DOWNLOAD_URL_RE.test(u),
+          )
+        : null);
+    if (!downloadUrl) return false;
+
+    const nameFromDesc = isPlausibleSandboxFilename(desc[2]) ? desc[2] : "";
+    let mimeFromDesc =
+      typeof desc[11] === "string" && SANDBOX_MIME_RE.test(desc[11].trim()) ? desc[11] : "";
+    if (!mimeFromDesc) {
+      for (const el of desc) {
+        if (typeof el === "string" && SANDBOX_MIME_RE.test(el.trim())) {
+          mimeFromDesc = el;
+          break;
+        }
+      }
+    }
+    pushEntry(downloadUrl, nameFromDesc || tagNameHint, mimeFromDesc);
+    return true;
+  };
+
+  const walk = (node, inheritedTagName = "", depth = 0) => {
+    if (!node || depth > 18 || results.length >= 32) return;
+    if (Array.isArray(node)) {
+      const firstTagMatch = typeof node[0] === "string" ? node[0].match(SANDBOX_FILE_TAG_RE) : null;
+      const tagName = firstTagMatch?.[1]?.trim() || inheritedTagName;
+      if (firstTagMatch && Array.isArray(node[2])) {
+        if (inspectFileDescriptor(node[2], tagName, true)) return;
+      }
+      if (inspectFileDescriptor(node, tagName, Boolean(firstTagMatch || inheritedTagName))) return;
+      for (let i = 0; i < node.length; i++) {
+        walk(node[i], tagName, depth + 1);
+      }
+      return;
+    }
+    if (typeof node === "object") {
+      for (const value of Object.values(node)) {
+        walk(value, inheritedTagName, depth + 1);
+      }
+    }
+  };
+
+  const candidates = Array.isArray(resObj[0]) ? resObj[0] : [];
+  for (const cand of candidates) {
+    if (Array.isArray(cand) && cand[12] !== undefined && cand[12] !== null) {
+      walk(cand[12], "", 0);
+    }
+  }
+  if (resObj[12] !== undefined && resObj[12] !== null) {
+    walk(resObj[12], "", 0);
+  }
+  // Fallback scan of remaining response metadata slots (skipping [0] candidates/text and [4] execution step traces)
+  for (let i = 1; i < resObj.length; i++) {
+    if (i === 4 || i === 12) continue;
+    if (resObj[i] !== undefined && resObj[i] !== null) {
+      walk(resObj[i], "", 0);
+    }
+  }
+  return results;
+}
+
+function turnMentionsFileTag(rawTurn) {
+  const cands = Array.isArray(rawTurn?.[3]?.[0]) ? rawTurn[3][0] : [];
+  for (const cand of cands) {
+    if (
+      Array.isArray(cand?.[1]) &&
+      cand[1].some((t) => typeof t === "string" && SANDBOX_FILE_TAG_RE.test(t))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function enrichTurnWithHnvqhbSandboxArtifacts(res, { tab, params }) {
+  if (!res || typeof res !== "object") return res;
+  const domCid = typeof res.__conversationId === "string" ? res.__conversationId : "";
+  if ("__conversationId" in res) delete res.__conversationId;
+  if (!params?.extractArtifacts) return res;
+
+  try {
+    let liveUrl = tab?.url || "";
+    if (tab?.id != null && typeof chrome.tabs?.get === "function") {
+      const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
+      if (freshTab?.url) liveUrl = freshTab.url;
+    }
+    const cid = normalizeConversationId(
+      domCid || extractConversationId(liveUrl) || params.conversationId || "",
+    );
+    if (!cid) return res;
+
+    let authSlot = 0;
+    const urlSlotMatch = params.authUser === undefined ? liveUrl.match(/\/u\/(\d+)\//) : null;
+    if (urlSlotMatch) {
+      authSlot = Number(urlSlotMatch[1]) || 0;
+    } else {
+      authSlot = await resolveEffectiveAuthSlot(params).catch(() => 0);
+    }
+
+    const rawIndex = params.index;
+    const turnIndex =
+      rawIndex !== undefined && rawIndex !== null && rawIndex !== "" && Number.isInteger(Number(rawIndex))
+        ? Number(rawIndex)
+        : -1;
+    const pageSize = Math.min(100, Math.max(10, (turnIndex >= 0 ? turnIndex : 0) + 5));
+    const wireCid = toWireConversationId(cid);
+
+    let sandboxEntries = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+      const parts = await batchExecute(authSlot, [
+        {
+          rpcid: "hNvQHb",
+          payload: JSON.stringify([wireCid, pageSize, null, 1, [0], [4], null, 1]),
+          identifier: "generic",
+        },
+      ]);
+      const okPart = parts.find((p) => p.rpcid === "hNvQHb" && !p.error);
+      const rawTurns = Array.isArray(okPart?.body?.[0]) ? okPart.body[0] : [];
+      const orderedRaw = [...rawTurns].reverse();
+      if (orderedRaw.length === 0) {
+        continue;
+      }
+      if (turnIndex >= 0 && turnIndex < pageSize && orderedRaw.length <= turnIndex && attempt === 0) {
+        continue;
+      }
+      const targetRawTurn =
+        turnIndex >= 0 && turnIndex < orderedRaw.length
+          ? orderedRaw[turnIndex]
+          : orderedRaw[orderedRaw.length - 1];
+      sandboxEntries = extractSandboxFilesFromHnvqhbTurn(targetRawTurn);
+      if (sandboxEntries.length > 0 || !turnMentionsFileTag(targetRawTurn)) {
+        break;
+      }
+    }
+
+    if (sandboxEntries.length === 0) return res;
+
+    const existingArtifacts = Array.isArray(res.artifacts) ? [...res.artifacts] : [];
+    const seenUrls = new Set(
+      existingArtifacts.map((a) => (typeof a?.url === "string" ? a.url : "")).filter(Boolean),
+    );
+    let totalBase64Chars = 0;
+    for (const art of existingArtifacts) {
+      if (typeof art?.base64 === "string") totalBase64Chars += art.base64.length;
+    }
+    if (Array.isArray(res.images)) {
+      for (const img of res.images) {
+        if (typeof img?.base64 === "string") totalBase64Chars += img.base64.length;
+      }
+    }
+
+    const appended = [];
+    for (const entry of sandboxEntries) {
+      if (seenUrls.has(entry.url)) continue;
+      seenUrls.add(entry.url);
+      const fetched = await fetchArtifactInServiceWorker(entry.url);
+      const finalName = entry.name || fetched.filename || `sandbox-artifact-${appended.length + 1}`;
+      if (!fetched.ok || !fetched.base64) {
+        appended.push({
+          name: finalName,
+          url: entry.url,
+          source: "sandbox",
+          extractionError: fetched.error || "fetch_failed",
+        });
+        continue;
+      }
+      if (totalBase64Chars + fetched.base64.length > MAX_TOTAL_ARTIFACT_BASE64_CHARS) {
+        appended.push({
+          name: finalName,
+          url: entry.url,
+          source: "sandbox",
+          extractionError: "exceeds_bridge_payload_limit",
+        });
+        continue;
+      }
+      totalBase64Chars += fetched.base64.length;
+      const mimeType =
+        entry.mimeType && entry.mimeType !== "application/octet-stream"
+          ? entry.mimeType
+          : fetched.mimeType || "application/octet-stream";
+      appended.push({
+        name: finalName,
+        url: entry.url,
+        mimeType,
+        base64: fetched.base64,
+        ...(typeof fetched.bytes === "number" ? { bytes: fetched.bytes } : {}),
+        source: "sandbox",
+      });
+    }
+
+    if (appended.length > 0) {
+      res.artifacts = [...appended, ...existingArtifacts];
+    }
+  } catch {
+    // Non-fatal: preserve DOM-extracted turn when hNvQHb enrichment is unavailable
+  }
+  return res;
 }
 
 function withManagedBootstrapHash(url) {
@@ -1220,7 +1596,7 @@ function resolveFastModelConfig(requestedModel, options = {}) {
   const wantsMedium = !wantsLow && (/-thinking-medium$|-medium$/i.test(raw));
   const base = raw.replace(/-(?:thinking(?:-(?:high|medium|low))?|high|medium|low|xhigh|no-think)$/i, "");
   const accountTier = normalizeAccountTier(options.accountTier);
-  const allowCarbon = accountTier === "ultra";
+  const allowCarbon = accountTier === "ultra" || Boolean(options.carbonAvailable);
 
   if (
     base === "carbon" ||
@@ -2383,8 +2759,10 @@ function extractRichSourcesFromCandidate(candidate) {
       const meta = entries[i]?.[3]?.[0];
       const url = typeof meta?.[1] === "string" ? meta[1].trim() : "";
       if (!/^https?:\/\//i.test(url)) continue;
-      const title = typeof meta?.[2] === "string" && meta[2].trim() ? meta[2].trim() : extractDomainSafe(url) || url;
-      byId.set(id, { id, title, url, domain: extractDomainSafe(url) });
+      const domain = extractDomainSafe(url);
+      if (/(?:^|\.)(?:googleusercontent\.com|gstatic\.com)$/i.test(domain)) continue;
+      const title = typeof meta?.[2] === "string" && meta[2].trim() ? meta[2].trim() : domain || url;
+      byId.set(id, { id, title, url, domain });
     }
   }
   const seenUrls = new Set();
@@ -2617,7 +2995,7 @@ function extractUrlsFromDeepNested(node, out, seen, depth = 0) {
       const v = node[i];
       if (typeof v === "string" && /^https?:\/\//i.test(v)) {
         const cleanUrl = v.trim();
-        if (!seen.has(cleanUrl) && !/(?:^|\.)googleusercontent\.com$/i.test(extractDomainSafe(cleanUrl))) {
+        if (!seen.has(cleanUrl) && !/(?:^|\.)(?:googleusercontent\.com|gstatic\.com)$/i.test(extractDomainSafe(cleanUrl))) {
           const maybeTitle =
             (typeof node[i + 1] === "string" && node[i + 1].trim() && !/^https?:\/\//i.test(node[i + 1])
               ? node[i + 1].trim()
@@ -2841,7 +3219,7 @@ function extractMarkdownLinksAsSources(text, existingSources) {
     try {
       const parsed = new URL(url);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
-      if (/(?:^|\.)googleusercontent\.com$/i.test(parsed.hostname)) continue;
+      if (/(?:^|\.)(?:googleusercontent\.com|gstatic\.com)$/i.test(parsed.hostname)) continue;
       seen.add(url);
       sources.push({
         title: title || parsed.hostname,
@@ -3187,8 +3565,12 @@ async function fastListModels(params = {}) {
   if (models.length === 0) {
     throw new Error("FAST_MODELS_EMPTY: otAQ7b returned no models.");
   }
+  const carbonAvailable = models.some(
+    (m) => !m.disabled && /carbon|code\s*&\s*complex/i.test(`${m.label} ${m.description || ""}`),
+  );
+  slotCarbonAvailable.set(key, carbonAvailable);
   const result = { currentModel: null, models };
-  dynamicModelCache.set(key, { at: Date.now(), result });
+  dynamicModelCache.set(key, { at: Date.now(), result, carbonAvailable });
   return result;
 }
 
@@ -4630,10 +5012,24 @@ async function fastGenerate(params = {}, emitProgress = null) {
     !params.model || /^(?:auto|gemini-auto)$/i.test(String(params.model).trim())
       ? "Neon"
       : params.model;
-  const mc = resolveFastModelConfig(effectiveModel, { accountTier: settings.accountTier });
+  const wantsCarbon = /\b(?:carbon|argon)\b|code\s*&\s*complex/i.test(String(effectiveModel || ""));
+  let carbonAvailable = Boolean(slotCarbonAvailable.get(String(authSlot)));
+  if (!carbonAvailable && wantsCarbon && settings.accountTier !== "ultra") {
+    const cachedTier = usageCache.get(String(authSlot))?.snapshot?.subscriptionTier;
+    if (cachedTier && /ULTRA/i.test(String(cachedTier))) {
+      carbonAvailable = true;
+    } else if (!slotCarbonAvailable.has(String(authSlot))) {
+      await fastListModels({ authUser: String(authSlot) }).catch(() => null);
+      carbonAvailable = Boolean(slotCarbonAvailable.get(String(authSlot)));
+    }
+  }
+  const mc = resolveFastModelConfig(effectiveModel, {
+    accountTier: settings.accountTier,
+    carbonAvailable,
+  });
   const defaultTimeoutMs =
-    feature === "deep_research" ? 600_000 : mc.mode === 8 ? 420_000 : mc.mode === 3 ? 300_000 : 180_000;
-  const timeoutMs = Math.min(900_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
+    feature === "deep_research" ? 2_700_000 : mc.mode === 8 ? 420_000 : mc.mode === 3 ? 300_000 : 180_000;
+  const timeoutMs = Math.min(7_200_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
   // Honor caller's exact timeoutMs (never silently inflate 180s to 360s).
   const hardTimeoutMs = timeoutMs;
   const startedAt = Date.now();
@@ -5123,14 +5519,15 @@ async function fastGenerate(params = {}, emitProgress = null) {
     // announcement while Gemini Web's cloud subagent is still running (conv.inProgress === true),
     // poll zero-tab via hNvQHb until the final report is populated (within remaining deadline).
     const remyKickoffRe =
-      /已解压|启动并行|正在后台|完成后将汇总|稍后将汇总|并行逐模块|i['’]ve unpacked|starting parallel|launched parallel|running in the background|will summarize once|once finished/i;
+      /已解压|启动并行|正在后台|完成后将汇总|稍后将汇总|并行逐模块|正在分析并稍后|请稍候|请稍等|稍候片刻|调研完成后将为您|检索完成后将为您|分析完成后将为您|完成后将为您呈现|完成后将为您提供|正在全面(?:检索|调研|分析|搜集|核查|梳理)|正在为您(?:检索|调研|分析|搜集|整理|生成)|i['’]ve unpacked|starting parallel|launched parallel|running in the background|will summarize once|once (?:the )?(?:research|analysis|search|investigation) is (?:complete|finished|done)|once finished|please (?:wait|hold on|bear with me)|putting your report together|ok,\s*starting now|great,\s*i['’]m on it|you can leave this chat|i['’]ll (?:present|provide|share|deliver) the (?:full|complete|comprehensive)/i;
     const remyCid = normalizeConversationId(parsed.cid) || activeCid;
     if (
       feature === "default" &&
       remyCid &&
       Date.now() + 8_000 < deadline &&
       ((parsed.text.trim().length > 0 &&
-        parsed.text.trim().length < 240 &&
+        parsed.text.trim().length < 480 &&
+        !/^#{1,3}\s|```|\n\|.+\|\n/m.test(parsed.text) &&
         remyKickoffRe.test(parsed.text)) ||
         (!parsed.text.trim() && parsed.thoughts.trim().length > 0))
     ) {
@@ -5394,7 +5791,7 @@ async function fastGenerate(params = {}, emitProgress = null) {
     const reportedModel = parsed.reportedModel || mc.requestedLabel;
     const modelDowngraded = detectModelDowngrade(mc, parsed.reportedModel);
     const cleanCid = normalizeConversationId(parsed.cid) || activeCid;
-    const temporaryDeleteError = temporary && cleanCid && !deferTemporaryDelete
+    const temporaryDeleteError = !parsed.partial && temporary && cleanCid && !deferTemporaryDelete
       ? await deleteOne(cleanCid)
       : null;
     if (cleanCid) orphanIds.delete(cleanCid);
@@ -5419,9 +5816,16 @@ async function fastGenerate(params = {}, emitProgress = null) {
       url: temporary || !cleanCid ? `${base}/app` : `${base}/app/${cleanCid}`,
     };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const isTimeoutErr =
+      !errMsg.includes("FAST_CANCELLED:") &&
+      (errMsg.includes("FAST_TIMEOUT:") || /timed out/i.test(errMsg) || /aborted/i.test(errMsg));
     const cleanCid = normalizeConversationId(streamState?.cid) || activeCid;
     if (!isFollowUp && cleanCid) {
-      if (deferTemporaryDelete) {
+      if (isTimeoutErr) {
+        // Never auto-delete remote conversation on timeout; report cid so Node surfaces it for later reading.
+        orphanIds.add(cleanCid);
+      } else if (deferTemporaryDelete) {
         // Always delegate disposable cleanup to Node's durable CleanupQueue (handles backend race retries).
         orphanIds.add(cleanCid);
       } else if (temporary) {
@@ -5620,16 +6024,20 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
 
     case "start_new_chat": {
       if (tabSlot === "default") sessionAuthUser = params.authUser;
-      const tab = await ensureManagedTab({
+      let tab = await ensureManagedTab({
         navigateIfNeeded: true,
         bringToFront: false,
         authUser: params.authUser,
         tabSlot,
       });
       const appUrl = buildAppBaseUrl(params.authUser ?? sessionAuthUser ?? (await getSettings()).authUser);
+      if (isGeminiOrigin(tab.url || "") && !isGeminiAppRoute(tab.url || "")) {
+        tab = await navigateManagedTab(tab, appUrl);
+      }
       const request = {
         action: "start_new_chat",
         temporary: Boolean(params.temporary),
+        mode: params.mode,
         appUrl,
         permitNavigation: true,
       };
@@ -5726,6 +6134,28 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
       return res;
     }
 
+    case "set_chat_mode": {
+      let tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot });
+      const appUrl = buildAppBaseUrl(params.authUser ?? sessionAuthUser ?? (await getSettings()).authUser);
+      if (isGeminiOrigin(tab.url || "") && !isGeminiAppRoute(tab.url || "")) {
+        tab = await navigateManagedTab(tab, appUrl);
+      }
+      const res = await sendToContentScript(tab, { action: "set_chat_mode", mode: params.mode });
+      if (res.__offOriginGate) {
+        return { gateSnapshot: res.__offOriginGate };
+      }
+      return res;
+    }
+
+    case "handle_task_approval": {
+      const tab = await ensureManagedTab({ navigateIfNeeded: false, bringToFront: false, tabSlot });
+      const res = await sendToContentScript(tab, { action: "handle_task_approval", decision: params.decision });
+      if (res.__offOriginGate) {
+        return { gateSnapshot: res.__offOriginGate };
+      }
+      return res;
+    }
+
     case "list_conversations":
     case "list_models":
     case "select_model":
@@ -5740,6 +6170,16 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
       const res = await sendToContentScript(tab, { action: method, ...params });
       if (res.__offOriginGate) {
         return { gateSnapshot: res.__offOriginGate };
+      }
+      if (method === "list_models" && Array.isArray(res?.models)) {
+        const authSlot = await resolveEffectiveAuthSlot(params).catch(() => 0);
+        const hasCarbon = res.models.some(
+          (m) => !m.disabled && /carbon|code\s*&\s*complex/i.test(`${m.label || ""} ${m.description || ""}`),
+        );
+        if (hasCarbon) slotCarbonAvailable.set(String(authSlot), true);
+      }
+      if (method === "extract_raw_turn" && res && typeof res === "object") {
+        await enrichTurnWithHnvqhbSandboxArtifacts(res, { tab, params });
       }
       return res;
     }
@@ -5910,6 +6350,7 @@ async function connectBridge() {
           msg.method === "fast_generate" &&
           result &&
           typeof result === "object" &&
+          !result.partial &&
           result.remoteConversationId &&
           (msg.params?.temporary !== false || msg.params?.deferTemporaryDelete)
         ) {
@@ -6337,6 +6778,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const ms = Math.min(30_000, Math.max(0, Number(message.ms) || 0));
       await new Promise((r) => setTimeout(r, ms));
       sendResponse({ ok: true });
+      return;
+    }
+
+    if (message?.type === "bridge_fetch_artifact" && typeof message.url === "string") {
+      const fetched = await fetchArtifactInServiceWorker(message.url);
+      sendResponse(fetched);
       return;
     }
 

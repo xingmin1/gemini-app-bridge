@@ -125,6 +125,7 @@ export function finalizeExtraction(
     sources: includeSources ? (raw.sources ?? []) : [],
     ...(canvas ? { canvas } : {}),
     images: raw.images ?? [],
+    ...(raw.artifacts && raw.artifacts.length > 0 ? { artifacts: raw.artifacts } : {}),
   };
 }
 

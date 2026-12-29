@@ -12,6 +12,7 @@ import type {
   AppConfig,
   ConnectionMode,
   ConversationSummary,
+  GeminiChatMode,
   GeminiFeature,
   ModelOption,
   PreparedUploadFile,
@@ -308,6 +309,47 @@ export class PlaywrightDriver implements GeminiDriver {
     });
   }
 
+  async setChatMode(mode: GeminiChatMode): Promise<{
+    mode: GeminiChatMode;
+    verified: boolean;
+    matchedLabel?: string;
+    alreadyActive?: boolean;
+    gateSnapshot?: SessionSnapshot;
+  }> {
+    return this.withDomLock(async () => {
+      const page = await this.getPageOrThrow({ navigateIfNeeded: true });
+      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
+      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      if (gate) return { mode, verified: false, gateSnapshot: gate };
+
+      return this.callContent<{
+        mode: GeminiChatMode;
+        verified: boolean;
+        matchedLabel?: string;
+        alreadyActive?: boolean;
+      }>(page, "set_chat_mode", { mode });
+    });
+  }
+
+  async handleTaskApproval(action: "allow_once" | "deny"): Promise<{
+    acted: boolean;
+    buttonLabel?: string;
+    gateSnapshot?: SessionSnapshot;
+  }> {
+    return this.withDomLock(async () => {
+      const page = await this.getPageOrThrow({ navigateIfNeeded: false });
+      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
+      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      if (gate) return { acted: false, gateSnapshot: gate };
+
+      return this.callContent<{ acted: boolean; buttonLabel?: string }>(
+        page,
+        "handle_task_approval",
+        { decision: action },
+      );
+    });
+  }
+
   async uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }> {
     if (files.length === 0) return {};
     return this.withDomLock(async () => {
@@ -391,13 +433,14 @@ export class PlaywrightDriver implements GeminiDriver {
 
   async extractRawTurn(
     index: number,
-    opts: { includeThoughts: boolean; extractImages: boolean },
+    opts: { includeThoughts: boolean; extractImages: boolean; extractArtifacts?: boolean },
   ): Promise<RawDomResponseExtraction> {
     const page = await this.getPageOrThrow({ navigateIfNeeded: false });
     return this.callContent<RawDomResponseExtraction>(page, "extract_raw_turn", {
       index,
       includeThoughts: opts.includeThoughts,
       extractImages: opts.extractImages,
+      ...(opts.extractArtifacts ? { extractArtifacts: true } : {}),
     });
   }
 

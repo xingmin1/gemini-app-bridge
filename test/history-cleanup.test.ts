@@ -348,8 +348,10 @@ describe("zero-residue history cleanup", () => {
     expect(errRes.ok).toBe(false);
     expect(errRes.job?.status).toBe("timed_out");
     expect(errRes.job?.error).not.toContain("MCP_ORPHAN_CID");
-    expect(errRes.job?.cleanup).toEqual({ policy: "auto_delete", remoteDeleted: true });
-    expect(deletedBatches).toContainEqual({ ids: ["fastcid_err"], authUser: "2" });
+    expect(errRes.job?.error).toContain("gemini-bridge read fastcid_err");
+    expect(errRes.job?.session.conversationId).toBe("fastcid_err");
+    expect(errRes.job?.cleanup).toEqual({ policy: "keep", remoteDeleted: false });
+    expect(deletedBatches).not.toContainEqual({ ids: ["fastcid_err"], authUser: "2" });
 
     // FAST_NO_IMAGES_FALLBACK deletes fastcid_noimg before DOM fallback runs (and DOM fallback also cleans up its own chat)
     const fallbackRes = await jm.submitAsk({
@@ -758,18 +760,16 @@ describe("zero-residue history cleanup", () => {
     expect(deletedBatches).toContainEqual({ ids: ["inflight_ok"], authUser: undefined });
     expect(await queue.list()).toEqual([]);
 
-    // Timeout error -> immediate delete AND delayed interrupted_resweep queued
+    // Timeout error -> strictly preserve remote conversation and clear crash-guard queue entry
     const timeoutRes = await jm.submitAsk({ prompt: "timeout-case", wait: true });
     expect(timeoutRes.ok).toBe(false);
     expect(timeoutRes.job?.status).toBe("timed_out");
-    expect(timeoutRes.job?.cleanup).toEqual({ policy: "auto_delete", remoteDeleted: true });
-    expect(deletedBatches).toContainEqual({ ids: ["inflight_timeout"], authUser: undefined });
+    expect(timeoutRes.job?.session.conversationId).toBe("inflight_timeout");
+    expect(timeoutRes.job?.error).toContain("gemini-bridge read inflight_timeout");
+    expect(timeoutRes.job?.cleanup).toEqual({ policy: "keep", remoteDeleted: false });
+    expect(deletedBatches).not.toContainEqual({ ids: ["inflight_timeout"], authUser: undefined });
     await new Promise((r) => setTimeout(r, 40));
-    const resweepRecords = await queue.list();
-    expect(resweepRecords).toHaveLength(1);
-    expect(resweepRecords[0]?.conversationId).toBe("inflight_timeout");
-    expect(resweepRecords[0]?.reason).toContain("interrupted_resweep");
-    expect(resweepRecords[0]!.nextAttemptAt).toBeGreaterThan(Date.now());
+    expect(await queue.list()).toEqual([]);
   });
 
   it("sweeps orphan Untitled ghost conversations safely while protecting normal titles, Untitled with turns, and user_bound chats", async () => {

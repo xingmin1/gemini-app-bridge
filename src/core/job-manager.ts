@@ -14,14 +14,19 @@ import {
 import type {
   CanvasArtifact,
   CodeBlock,
+  ExtractedArtifactRaw,
   ExtractedResponse,
+  FailedDownloadArtifact,
   FailedImageArtifact,
   GemSummary,
+  GeminiChatMode,
   GeminiFeature,
   IsolationMode,
   MountedSkillSpec,
   RpcProgressEvent,
+  SavedDownloadArtifact,
   SavedImageArtifact,
+  TaskApprovalMode,
   SessionSnapshot,
   SourceLink,
   StreamProbe,
@@ -29,17 +34,21 @@ import type {
 import {
   detectImageFormatFromBytes,
   prepareUploadFiles,
+  saveDownloadedArtifacts,
   saveGeneratedImages,
   saveReportToFile,
   truncateMarkdown,
+  validateSafeOutputPath,
 } from "./artifacts.js";
 import { imageQuotaNotice } from "./image-quota.js";
 import { finalizeExtraction, renderFullReportMarkdown, stripGeminiCites } from "./markdown.js";
+import { createLogger } from "../logger.js";
 import type { ManagedSessionRecord, SessionStore } from "./session-store.js";
 
 export type JobStatus =
   | "running"
   | "awaiting_research_plan"
+  | "awaiting_task_approval"
   | "completed"
   | "stopped"
   | "timed_out"
@@ -49,6 +58,7 @@ export type JobStatus =
 
 export interface AskOptions {
   prompt: string;
+  mode?: GeminiChatMode;
   files?: string[];
   model?: string;
   gemId?: string;
@@ -64,11 +74,13 @@ export interface AskOptions {
   authUser?: string;
   wait?: boolean;
   researchPlanAction?: "auto_confirm" | "pause";
+  taskApproval?: TaskApprovalMode;
   includeThoughts?: boolean;
   includeSources?: boolean;
   saveToFile?: string;
   overwriteSaveFile?: boolean;
   downloadImagesDir?: string;
+  downloadArtifactsDir?: string;
   includeImagesInline?: boolean;
   maxResponseChars?: number;
   timeoutMs?: number;
@@ -120,12 +132,21 @@ interface ConversationReference {
 export interface JobSnapshot {
   jobId: string;
   status: JobStatus;
-  phase?: "kickoff" | "awaiting_research_plan" | "cloud_researching" | "generating" | "completed" | "stopped" | "failed" | "timed_out" | "quota_limited" | "gated";
+  phase?: "kickoff" | "awaiting_research_plan" | "awaiting_task_approval" | "cloud_researching" | "generating" | "completed" | "stopped" | "failed" | "timed_out" | "quota_limited" | "gated";
   recommendedPollSec?: number;
   transport?: JobTransport;
   fallbackReason?: string;
   requestedModel?: string | null;
   modelDowngraded?: boolean;
+  mode?: GeminiChatMode;
+  awaitingTaskApproval?: boolean;
+  errorCode?: string;
+  taskApproval?: {
+    required: boolean;
+    prompt?: string;
+    buttons?: string[];
+    policy: TaskApprovalMode;
+  };
   feature: GeminiFeature;
   isolation: IsolationMode;
   temporaryActive: boolean;
@@ -157,6 +178,8 @@ export interface JobSnapshot {
     savedFileError?: string;
     savedImages?: SavedImageArtifact[];
     failedImages?: FailedImageArtifact[];
+    savedArtifacts?: SavedDownloadArtifact[];
+    failedArtifacts?: FailedDownloadArtifact[];
     inlineImages?: Array<{ mimeType: string; base64: string }>;
     uiBanner?: string;
     stoppedEarly: boolean;
@@ -203,6 +226,16 @@ interface InternalJobState {
   cleanupPromise?: Promise<void>;
   lastClientActivityAt: number;
   released?: boolean;
+  handedOffToAsync?: boolean;
+  chatMode?: GeminiChatMode;
+  taskApproval?: TaskApprovalMode;
+  awaitingTaskApproval?: boolean;
+  taskApprovalPrompt?: string;
+  taskApprovalButtons?: string[];
+  taskAutoApprovalCount?: number;
+  lastTaskApprovalClickAt?: number;
+  kickoffPreambleFirstSeenAt?: number;
+  errorCode?: string;
   feature: GeminiFeature;
   isolation: IsolationMode;
   temporaryActive: boolean;
@@ -228,6 +261,7 @@ interface InternalJobState {
   saveToFile?: string;
   overwriteSaveFile: boolean;
   downloadImagesDir?: string;
+  downloadArtifactsDir?: string;
   includeImagesInline: boolean;
   maxResponseChars: number;
   artifactsPromise?: Promise<void>;
@@ -235,6 +269,8 @@ interface InternalJobState {
   savedFileError?: string;
   savedImages?: SavedImageArtifact[];
   failedImages?: FailedImageArtifact[];
+  savedArtifacts?: SavedDownloadArtifact[];
+  failedArtifacts?: FailedDownloadArtifact[];
   extracted?: ExtractedResponse;
   partial?: boolean;
   uiBanner?: string;
@@ -272,15 +308,73 @@ function resolveDefaultMaxResponseChars(opts: Pick<AskOptions, "maxResponseChars
 }
 
 const ASYNC_KICKOFF_PREAMBLE_RE =
-  /已解压|启动并行|正在后台|完成后将汇总|稍后将汇总|并行逐模块|正在分析并稍后|i['’]ve unpacked|starting parallel|launched parallel|running in the background|will summarize once|once finished|putting your report together|ok,\s*starting now/i;
+  /已解压|启动并行|正在后台|完成后将汇总|稍后将汇总|并行逐模块|正在分析并稍后|请稍候|请稍等|稍候片刻|调研完成后将为您|检索完成后将为您|分析完成后将为您|完成后将为您呈现|完成后将为您提供|正在全面(?:检索|调研|分析|搜集|核查|梳理)|正在为您(?:检索|调研|分析|搜集|整理|生成)|i['’]ve unpacked|starting parallel|launched parallel|running in the background|will summarize once|once (?:the )?(?:research|analysis|search|investigation) is (?:complete|finished|done)|once finished|please (?:wait|hold on|bear with me)|putting your report together|ok,\s*starting now|great,\s*i['’]m on it|you can leave this chat|i['’]ll (?:present|provide|share|deliver) the (?:full|complete|comprehensive)/i;
+
+const TASK_GOAL_NON_WORKING_RE =
+  /(?:\b(?:complete|completed|done|finished|ready|succeeded|success|fail|failed|failure|error|errored|stop|stopped|cancel|cancelled|canceled|abort|aborted|interrupted|timed\s*out|timeout|paused|pause|waiting(?:\s+for\b)?|needs?\s+(?:input|approval|confirmation|attention|review)|awaiting(?:\s+(?:approval|input|confirmation))?|action\s+required)\b|已完成|任务完成|任务已完成|全部完成|(?:^|[\s\d步项阶段任务])完成(?:\s*$|[。.])|失败|出错|错误|已停止|已取消|已中止|已暂停|等待输入|等待确认|等待批准|等待审批|需要输入|需要确认|需要批准)/i;
+
+const TASK_GOAL_FRACTION_RE =
+  /^(?:step\s*|第\s*)?(\d+)(?:\s*\/\s*|\s+of\s+)(\d+)(?:\s*(?:steps?|tasks?|stages?|items?|phases?|个?步骤|步|项|阶段))?$/i;
+
+const TASK_GOAL_ACTIVE_RE =
+  /(?:\b(?:getting\s+started|working|running|executing|in\s+progress|searching|thinking|analyzing|building|creating|planning|researching|writing|generating|loading|preparing|processing|fetching|reading|checking|verifying|compiling|summarizing|finalizing|finishing|completing|step\s+\d+)\b|正在|准备中|进行中|运行中|执行中|处理中|检索中|调研中|分析中|思考中|生成中|搜索中|研究中|开始执行|开始研究|第\s*\d+\s*步)/i;
+
+function isTaskGoalStatusActive(goalStatus: string | undefined | null): boolean {
+  const text = (goalStatus || "").replace(/\s+/g, " ").trim();
+  if (!text) return false;
+  if (TASK_GOAL_NON_WORKING_RE.test(text)) return false;
+  const frac = text.match(TASK_GOAL_FRACTION_RE);
+  if (frac) {
+    const cur = Number.parseInt(frac[1], 10);
+    const total = Number.parseInt(frac[2], 10);
+    return total > 0 && cur < total;
+  }
+  return TASK_GOAL_ACTIVE_RE.test(text);
+}
 
 const INLINEABLE_TEXT_EXT_RE =
   /\.(?:md|markdown|txt|ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|cpp|h|cs|rb|php|swift|kt|sql|vue|svelte|sh|ps1|toml|json|yaml|yml|xml|html|css|log)$/i;
 
 function isLikelyAsyncKickoffPreamble(markdown: string): boolean {
   const trimmed = markdown.trim();
-  if (!trimmed || trimmed.length >= 220) return false;
+  if (!trimmed || trimmed.length >= 480) return false;
+  if (/^#{1,3}\s|```|\n\|.+\|\n/m.test(trimmed)) return false;
   return ASYNC_KICKOFF_PREAMBLE_RE.test(trimmed);
+}
+
+const DR_PLAN_ZH_RE = /研究计划|拟定的?方案|研究方案|开始研究前告诉我/;
+const DR_PLAN_EN_RE =
+  /\bresearch plan\b|\bplan to tackle\b|\bif you need to update it\b|\bmake changes\b|(?:here['’]?s|here\s+is|this\s+is)\s+(?:the|my|a)\s+plan\s+i(?:['’]?ve|\s+have)\s+put\s+together\b|\bput\s+together\b[\s\S]{0,40}\bresearch\s+plan\b|\blet\s+me\s+know\s+if\s+you\s+need\s+any\s+changes\s+(?:before\s+i\s+start\s+researching|to\s+(?:this|the|my)\s+(?:research\s+)?plan)\b|\bi(?:['’]?ve|\s+have)\s+put\s+together\s+a\s+plan\b[\s\S]{0,60}\blet\s+me\s+know\s+if\s+you\s+need\s+any\s+changes\b/i;
+const DR_PLAN_EXCLUDE_RE =
+  /\b(?:i(?:['’]?ve|\s+have)\s+completed\s+your\s+research|your\s+research\s+(?:is|has\s+been)\s+(?:complete|completed|done|finished)|i['’]?m\s+on\s+it\b[\s\S]{0,80}(?:deep\s+)?research|you\s+can\s+leave\s+this\s+chat)\b|^(?:deep\s+research\s+can\s+take\s+up\s+to|正在进行深度研究|完成后会通知您)|已完成(?:您|你)?的?(?:深度)?研究/i;
+const DR_PLAN_CLARIFY_QUESTION_RE =
+  /\?\s*$|\b(?:could\s+you\s+clarify|please\s+clarify|can\s+you\s+clarify|do\s+you\s+want|which\s+[\s\S]{0,40}\b(?:prefer|care\s+about|focus\s+on))\b/i;
+const DR_PLAN_STRONG_DECLARATION_RE =
+  /(?:here['’]?s|here\s+is|this\s+is)\s+(?:the|my|a)\s+(?:research\s+plan|plan\s+i(?:['’]?ve|\s+have)\s+put\s+together)\b|\bi(?:['’]?ve|\s+have)\s+put\s+together\s+a\s+research\s+plan\b/i;
+
+export function detectDeepResearchPlanText(
+  text: string,
+): { matched: boolean; isZh: boolean } {
+  const trimmed = String(text || "").trim();
+  if (!trimmed || trimmed.length >= 300) {
+    return { matched: false, isZh: false };
+  }
+  if (DR_PLAN_EXCLUDE_RE.test(trimmed)) {
+    return { matched: false, isZh: false };
+  }
+  const isZh = DR_PLAN_ZH_RE.test(trimmed);
+  if (isZh) {
+    return { matched: true, isZh: true };
+  }
+  // Reject clarifying questions unless accompanied by a strong plan-card declaration
+  // (so real plan cards ending in e.g. "Ready to start?" still match).
+  if (
+    DR_PLAN_CLARIFY_QUESTION_RE.test(trimmed) &&
+    !DR_PLAN_STRONG_DECLARATION_RE.test(trimmed)
+  ) {
+    return { matched: false, isZh: false };
+  }
+  return { matched: DR_PLAN_EN_RE.test(trimmed), isZh: false };
 }
 
 function maybeInlineSmallTextFilesForFast(
@@ -474,6 +568,7 @@ export class JobManager {
   private maintenanceTail: Promise<void> = Promise.resolve();
   private maintenanceError?: string;
   private disposed = false;
+  private readonly logger = createLogger(false);
 
   private readonly inFlightAuthSlotCounts = new Map<string, number>();
   private readonly authSlotCooldownUntil = new Map<string, number>();
@@ -735,6 +830,7 @@ export class JobManager {
         !this.activeDomJobIds.has(job.jobId) ||
         isTerminalJobStatus(job.status) ||
         job.status === "gated" ||
+        job.status === "awaiting_task_approval" ||
         job.status === "timed_out"
       ) {
         stopDriver();
@@ -750,7 +846,8 @@ export class JobManager {
             this.disposed ||
             !this.activeDomJobIds.has(job.jobId) ||
             isTerminalJobStatus(job.status) ||
-            job.status === "gated"
+            job.status === "gated" ||
+            job.status === "awaiting_task_approval"
           ) {
             stopDriver();
           }
@@ -1062,7 +1159,53 @@ export class JobManager {
     });
   }
 
+  private async preserveConversationOnTimeout(
+    job: InternalJobState,
+    extraCid?: string | null,
+    extraAuthUser?: string,
+  ): Promise<string | null> {
+    const cid =
+      normalizeConversationId(
+        extraCid || job.remoteConversationId || job.session.conversationId || "",
+      ) ?? null;
+    if (extraAuthUser !== undefined && !job.authUser) {
+      job.authUser = extraAuthUser;
+    }
+    if (!cid) return null;
+    job.remoteConversationId = cid;
+    job.disposable = false;
+    job.cleanup = { policy: "keep", remoteDeleted: false };
+    const authUser = job.authUser ?? this.driver.config.authUser;
+    const baseUrl =
+      authUser && Number(authUser) > 0
+        ? `https://gemini.google.com/u/${encodeURIComponent(authUser)}/app/${cid}`
+        : `https://gemini.google.com/app/${cid}`;
+    job.session = {
+      ...job.session,
+      conversationId: cid,
+      url: job.session.url && job.session.url.includes(cid) ? job.session.url : baseUrl,
+    };
+    const cleanupKey = `${authUser ?? ""}:${cid}`;
+    const keysToClear = Array.from(
+      new Set([cleanupKey, ...(job.cleanupKey ? [job.cleanupKey] : [])]),
+    );
+    await this.cleanupQueue.markSucceeded(keysToClear).catch(() => {});
+    const readHint = `Remote conversation "${cid}" was preserved (auto-delete skipped on timeout). Continue reading later via 'gemini-bridge read ${cid}' or gemini_get_conversation(conversationId="${cid}").`;
+    if (job.error && !job.error.includes(`gemini-bridge read ${cid}`)) {
+      job.error = `${job.error} ${readHint}`;
+    } else if (!job.error) {
+      job.error = readHint;
+    }
+    if (!job.uiBanner) {
+      job.uiBanner = readHint;
+    } else if (!job.uiBanner.includes(`gemini-bridge read ${cid}`)) {
+      job.uiBanner = `${job.uiBanner} ${readHint}`;
+    }
+    return cid;
+  }
+
   private finalizeJobCleanup(job: InternalJobState): Promise<void> {
+    if (job.status === "timed_out") return Promise.resolve();
     if (!job.disposable || !job.remoteConversationId || job.cleanup.remoteDeleted) return Promise.resolve();
     const id = job.remoteConversationId;
     return job.cleanupPromise ??= (async () => {
@@ -1483,6 +1626,11 @@ export class JobManager {
           this.driver.inspectSession({ ensureOpen: false }),
         ).catch(() => null);
         if (snap) this.observeDomSession(current, snap);
+        if (current.status === "timed_out") {
+          await this.preserveConversationOnTimeout(current);
+          await this.finishDomJob(current);
+          continue;
+        }
         if (!snap || snap.status !== "generating" || now - current.updatedAt >= TIMED_OUT_LEASE_TTL_MS) {
           if (current.disposable && snap?.status === "generating") {
             await this.runInJobSlot(current.tabSlot, () => this.driver.stopGeneration()).catch(() => {});
@@ -1491,11 +1639,34 @@ export class JobManager {
         }
         continue;
       }
-      if (now - current.lastClientActivityAt >= STALE_JOB_LEASE_TTL_MS) {
+      const leaseExpiryAt = Math.max(
+        current.lastClientActivityAt + STALE_JOB_LEASE_TTL_MS,
+        current.cloudDeadline ?? 0,
+      );
+      if (now >= leaseExpiryAt) {
         const snap = await this.runInJobSlot(current.tabSlot, () =>
           this.driver.inspectSession({ ensureOpen: false }),
         ).catch(() => null);
         if (snap) this.observeDomSession(current, snap);
+        const deadlineReached = Boolean(current.cloudDeadline && now >= current.cloudDeadline);
+        const hasRemoteConversation = Boolean(
+          current.remoteConversationId || current.session.conversationId,
+        );
+        if (deadlineReached || hasRemoteConversation) {
+          current.status = "timed_out";
+          if (!current.error) {
+            current.error = deadlineReached
+              ? "Job lease expired after reaching task timeout deadline."
+              : "Job lease expired after inactivity timeout.";
+          }
+          const preservedCid = await this.preserveConversationOnTimeout(current);
+          if (!preservedCid && current.disposable) {
+            await this.runInJobSlot(current.tabSlot, () => this.driver.stopGeneration()).catch(() => {});
+          }
+          current.updatedAt = now;
+          await this.finishDomJob(current);
+          continue;
+        }
         if (current.disposable) {
           await this.runInJobSlot(current.tabSlot, () => this.driver.stopGeneration()).catch(() => {});
         }
@@ -1539,7 +1710,9 @@ export class JobManager {
         if (
           current &&
           current.feature !== "deep_research" &&
+          current.chatMode !== "task" &&
           current.status !== "awaiting_research_plan" &&
+          current.status !== "awaiting_task_approval" &&
           (!current.submitted || current.activeWaiters > 0)
         ) {
           anyShort = true;
@@ -1677,6 +1850,10 @@ export class JobManager {
         ...(job.failedImages && job.failedImages.length > 0
           ? { failedImages: job.failedImages }
           : {}),
+        ...(job.savedArtifacts ? { savedArtifacts: job.savedArtifacts } : {}),
+        ...(job.failedArtifacts && job.failedArtifacts.length > 0
+          ? { failedArtifacts: job.failedArtifacts }
+          : {}),
         ...(inlineImages && inlineImages.length > 0 ? { inlineImages } : {}),
         ...(job.uiBanner ? { uiBanner: job.uiBanner } : {}),
         stoppedEarly: job.status === "stopped",
@@ -1697,7 +1874,7 @@ export class JobManager {
       job.status === "running"
         ? phase === "cloud_researching"
           ? 60
-          : phase === "kickoff"
+          : phase === "kickoff" || job.chatMode === "task"
             ? 15
             : job.progressStage === "thinking" || job.progressStage === "requesting"
               ? 15
@@ -1713,6 +1890,21 @@ export class JobManager {
       ...(job.fallbackReason ? { fallbackReason: job.fallbackReason } : {}),
       ...(job.requestedModel ? { requestedModel: job.requestedModel } : {}),
       ...(job.modelDowngraded ? { modelDowngraded: true } : {}),
+      ...(job.chatMode ? { mode: job.chatMode } : {}),
+      ...(job.awaitingTaskApproval ? { awaitingTaskApproval: true } : {}),
+      ...(job.errorCode ? { errorCode: job.errorCode } : {}),
+      ...(job.awaitingTaskApproval
+        ? {
+            taskApproval: {
+              required: true,
+              ...(job.taskApprovalPrompt ? { prompt: job.taskApprovalPrompt } : {}),
+              ...(job.taskApprovalButtons && job.taskApprovalButtons.length > 0
+                ? { buttons: job.taskApprovalButtons }
+                : {}),
+              policy: job.taskApproval ?? "report_only",
+            },
+          }
+        : {}),
       feature: job.feature,
       isolation: job.isolation,
       temporaryActive: job.temporaryActive,
@@ -1793,6 +1985,53 @@ export class JobManager {
         ];
       }
     }
+    if (job.downloadArtifactsDir) {
+      const mergedArtifacts: ExtractedArtifactRaw[] = [...(extracted.artifacts ?? [])];
+      const seenUrls = new Set(
+        mergedArtifacts.map((a) => a.url).filter((u): u is string => Boolean(u)),
+      );
+      if (Array.isArray(extracted.images) && extracted.images.length > 0) {
+        for (let i = 0; i < extracted.images.length; i++) {
+          const img = extracted.images[i];
+          if (!img?.base64 || (img.url && seenUrls.has(img.url))) continue;
+          const ext =
+            img.mimeType === "image/jpeg"
+              ? "jpg"
+              : img.mimeType === "image/webp"
+                ? "webp"
+                : "png";
+          mergedArtifacts.push({
+            name: `generated-image-${i + 1}.${ext}`,
+            url: img.url,
+            mimeType: img.mimeType || "image/png",
+            base64: img.base64,
+            source: "image",
+          });
+        }
+      }
+      if (mergedArtifacts.length > 0) {
+        try {
+          const artResult = await saveDownloadedArtifacts(
+            mergedArtifacts,
+            job.downloadArtifactsDir,
+            job.jobId,
+            { outputRoot: this.driver.config.outputRoot },
+          );
+          job.savedArtifacts = artResult.saved;
+          job.failedArtifacts = artResult.failed;
+        } catch (err) {
+          job.failedArtifacts = [
+            {
+              name: job.downloadArtifactsDir,
+              reason: err instanceof Error ? err.message : String(err),
+            },
+          ];
+        }
+      }
+    }
+    if (extracted.artifacts) {
+      extracted.artifacts = extracted.artifacts.map(({ base64: _b64, ...rest }) => rest);
+    }
     if (!job.includeImagesInline) extracted.images = [];
   }
 
@@ -1862,6 +2101,7 @@ export class JobManager {
       jobId,
       status: "running",
       transport: "fast_rpc",
+      handedOffToAsync: false,
       cleanup: { policy: ctx.cleanupPolicy, remoteDeleted: false },
       disposable: ctx.disposable,
       targetConversationId: sessionRecord?.conversationId ?? null,
@@ -2003,12 +2243,7 @@ export class JobManager {
         job.updatedAt = Date.now();
         this.activeFastJobIds.delete(jobId);
         void this.driver.cancelFastGenerate?.(jobId).catch(() => {});
-        if (ctx.disposable && job.remoteConversationId) {
-          const cid = job.remoteConversationId;
-          void this.finalizeJobCleanup(job)
-            .then(() => this.scheduleInterruptedResweep(job, cid, "watchdog_timeout"))
-            .catch(() => {});
-        }
+        void this.preserveConversationOnTimeout(job).catch(() => {});
       }, hardWatchdogMs);
       job.deadlineTimer.unref?.();
       try {
@@ -2099,7 +2334,7 @@ export class JobManager {
         };
 
         if (watchdogFired) {
-          await cleanupAbandonedTurn1("session_turn1_watchdog");
+          await this.preserveConversationOnTimeout(job, remoteCid);
           return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
         }
 
@@ -2172,10 +2407,24 @@ export class JobManager {
           feature !== "create_image" && !imageInputs &&
           (opts.downloadImagesDir || opts.includeImagesInline) &&
           extractedImages.length === 0 &&
-          opts.wait !== false
+          opts.wait !== false &&
+          !job.handedOffToAsync
         ) {
           job.fallbackReason = "FAST_NO_IMAGES_FALLBACK";
           await this.finalizeJobCleanup(job);
+          // Re-check after await: soft_handoff may have exposed jobId during cleanup.
+          if (job.handedOffToAsync) {
+            job.status = "failed";
+            job.error = "FAST_NO_IMAGES_FALLBACK";
+            job.updatedAt = Date.now();
+            this.logger.warn("fast_rpc job failed after async handoff during no-images cleanup", {
+              jobId,
+              elapsedMs: Math.max(0, job.updatedAt - startedAt),
+              fallbackReason: "FAST_NO_IMAGES_FALLBACK",
+              msg: "FAST_NO_IMAGES_FALLBACK",
+            });
+            return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
+          }
           this.jobs.delete(jobId);
           return { handled: false, fallbackReason: "FAST_NO_IMAGES_FALLBACK" };
         }
@@ -2219,12 +2468,32 @@ export class JobManager {
             touch: true,
           });
         }
+        if (res.partial) {
+          job.partial = true;
+          job.status = "timed_out";
+          job.error = res.partialTimeoutReason || "FAST_TIMEOUT: Partial response preserved after timeout.";
+          job.uiBanner =
+            "Generation timed out after streaming partial content; partial text was preserved" +
+            (job.savedFile ? ` and saved to ${job.savedFile.path}.` : ".");
+          await this.preserveConversationOnTimeout(job, remoteCid);
+          job.updatedAt = Date.now();
+          if (watchdogFired || job.stopController.signal.aborted || (job.status as JobStatus) === "stopped") {
+            if (!watchdogFired) job.status = "stopped";
+            return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
+          }
+          return {
+            handled: true,
+            result: { ok: true, job: this.formatSnapshot(job), session: job.session },
+          };
+        }
         const suspiciousShort =
-          !res.partial && ctx.preparedFiles.length > 0 && isLikelyAsyncKickoffPreamble(markdown);
+          !res.partial && isLikelyAsyncKickoffPreamble(markdown);
         if (suspiciousShort) {
           job.suspiciousShortReply = true;
+          job.disposable = false;
           job.uiBanner =
-            "Gemini returned a short kickoff message while processing uploaded files (likely running an async cloud subagent). Remote conversation was preserved instead of auto-deleted—call gemini_get_conversation(conversationId) later to retrieve the completed report, or pass a directory/plain-text bundle instead of .zip.";
+            "Gemini returned a short kickoff message while running async cloud steps. Remote conversation was preserved instead of auto-deleted" +
+            (remoteCid ? `—call 'gemini-bridge read ${remoteCid}' or gemini_get_conversation(conversationId="${remoteCid}") later to retrieve the completed report.` : ".");
           if (remoteCid) {
             job.session = {
               ...job.session,
@@ -2249,22 +2518,6 @@ export class JobManager {
         if (watchdogFired || job.stopController.signal.aborted || (job.status as JobStatus) === "stopped") {
           if (!watchdogFired) job.status = "stopped";
           return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
-        }
-        if (res.partial) {
-          job.partial = true;
-          job.status = "timed_out";
-          job.error = res.partialTimeoutReason || "FAST_TIMEOUT: Partial response preserved after timeout.";
-          job.uiBanner =
-            "Generation timed out after streaming partial content; partial text was preserved" +
-            (job.savedFile ? ` and saved to ${job.savedFile.path}.` : ".");
-          job.updatedAt = Date.now();
-          if (ctx.disposable && (job.remoteConversationId || remoteCid)) {
-            this.scheduleInterruptedResweep(job, job.remoteConversationId ?? remoteCid, "partial_timeout");
-          }
-          return {
-            handled: true,
-            result: { ok: true, job: this.formatSnapshot(job), session: job.session },
-          };
         }
         if (feature === "create_image" &&
             (opts.downloadImagesDir ? !job.savedImages?.length :
@@ -2292,6 +2545,36 @@ export class JobManager {
             ...(job.remoteConversationId ? [job.remoteConversationId] : []),
           ]),
         );
+        const isFastTimeoutErr =
+          !msg.includes("FAST_CANCELLED:") &&
+          !msg.includes("NEEDS_LOGIN:") &&
+          !msg.includes("QUOTA_LIMITED:") &&
+          (msg.includes("FAST_TIMEOUT:") ||
+            /Extension RPC .*timed out/i.test(msg) ||
+            /heartbeat timed out/i.test(msg) ||
+            /Chrome extension disconnected|Replaced stale extension client connection/i.test(msg) ||
+            (/aborted/i.test(msg) && !msg.includes("FAST_UPLOAD_FALLBACK:")));
+        if (watchdogFired || isFastTimeoutErr) {
+          job.status = "timed_out";
+          if (!watchdogFired) {
+            job.error = msg;
+          }
+          const preservedCid =
+            job.remoteConversationId ?? allOrphans[allOrphans.length - 1] ?? null;
+          await this.preserveConversationOnTimeout(job, preservedCid, orphanAuthUser);
+          job.updatedAt = Date.now();
+          if (job.handedOffToAsync) {
+            this.logger.warn("fast_rpc job timed out or disconnected after async handoff", {
+              jobId,
+              elapsedMs: Math.max(0, job.updatedAt - startedAt),
+              fallbackReason: /Chrome extension disconnected|Replaced stale extension client connection/i.test(msg)
+                ? "FAST_DISCONNECTED"
+                : "FAST_TIMEOUT",
+              msg,
+            });
+          }
+          return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
+        }
         if (!followUpNow && (ctx.disposable || isNewSessionTurn1) && allOrphans.length > 0) {
           if (ctx.disposable && allOrphans.length === 1) {
             job.remoteConversationId = allOrphans[0];
@@ -2327,9 +2610,6 @@ export class JobManager {
             }
           }
         }
-        if (watchdogFired) {
-          return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
-        }
         if (msg.includes("NEEDS_LOGIN:")) {
           job.status = "gated";
           job.error = msg;
@@ -2364,14 +2644,6 @@ export class JobManager {
           job.updatedAt = Date.now();
           return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
         }
-        if (
-          (msg.includes("FAST_TIMEOUT:") || (/aborted/i.test(msg) && !msg.includes("FAST_UPLOAD_FALLBACK:")))
-        ) {
-          job.status = "timed_out";
-          job.error = msg;
-          job.updatedAt = Date.now();
-          return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
-        }
         if (msg.includes("CURSOR_STALE:") && opts.sessionKey && sessionRecord) {
           await this.sessionStore
             .upsert({
@@ -2386,13 +2658,19 @@ export class JobManager {
             })
             .catch(() => {});
         }
-        if (opts.wait === false) {
+        const fallbackReason = classifyFastFallbackReason(msg);
+        if (opts.wait === false || job.handedOffToAsync) {
           job.status = "failed";
           job.error = msg;
           job.updatedAt = Date.now();
+          this.logger.warn("fast_rpc job failed after async handoff or no-wait", {
+            jobId,
+            elapsedMs: Math.max(0, job.updatedAt - startedAt),
+            fallbackReason: fallbackReason ?? "FAST_ERROR_FALLBACK",
+            msg,
+          });
           return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
         }
-        const fallbackReason = classifyFastFallbackReason(msg);
         if (fallbackReason) {
           this.jobs.delete(jobId);
           return { handled: false, fallbackReason };
@@ -2442,7 +2720,8 @@ export class JobManager {
       });
       const winner = await Promise.race([run, capPromise]);
       if (capTimer) clearTimeout(capTimer);
-      if (winner === "soft_handoff" && !isTerminalJobStatus(job.status)) {
+      if (winner === "soft_handoff" && !isTerminalJobStatus(job.status) && this.jobs.get(jobId) === job) {
+        job.handedOffToAsync = true;
         return {
           handled: true,
           result: {
@@ -2472,27 +2751,29 @@ export class JobManager {
     job?: JobSnapshot;
     session?: SessionSnapshot;
   }> {
+    const chatMode: GeminiChatMode = opts.mode === "task" ? "task" : "chat";
+    const taskApprovalPolicy: TaskApprovalMode =
+      opts.taskApproval === "auto_allow_once" ? "auto_allow_once" : "report_only";
     const requestedFeature: GeminiFeature = opts.feature ?? "default";
-    const rerouteDeprecatedDeepResearch =
-      requestedFeature === "deep_research" &&
-      this.driver.connectionMode === "extension" &&
-      opts.researchPlanAction !== "pause" &&
-      Boolean(this.driver.config?.appUrl?.startsWith("https://gemini.google.com")) &&
-      typeof this.driver.fastGenerate === "function";
-    const feature: GeminiFeature = rerouteDeprecatedDeepResearch ? "default" : requestedFeature;
-    const effectiveOpts: AskOptions = rerouteDeprecatedDeepResearch
-      ? {
-          ...opts,
-          feature: "default",
-          includeSources: opts.includeSources ?? true,
-          timeoutMs: opts.timeoutMs ?? 360_000,
-        }
-      : opts;
+    const feature: GeminiFeature = requestedFeature;
+    const effectiveOpts: AskOptions = opts;
     const hasFiles = Boolean(effectiveOpts.files && effectiveOpts.files.length > 0);
     // Gemini App's Temporary Chat does not support Deep Research, Canvas, or DOM file ingestion.
     // Keep temporary eligible for zero-tab fast upload when feature='default' and no sessionKey/conversationId.
-    const requiresDomSessionMode = feature === "deep_research" || feature === "canvas";
+    const requiresDomSessionMode =
+      feature === "deep_research" || feature === "canvas" || chatMode === "task";
     const requiresSessionMode = hasFiles || requiresDomSessionMode;
+    if (chatMode === "task" && effectiveOpts.isolation === "temporary") {
+      throw new Error(
+        "Cannot combine mode='task' with isolation='temporary'. Gemini /app Task mode runs in an isolated /app task thread.",
+      );
+    }
+    if (effectiveOpts.downloadArtifactsDir) {
+      validateSafeOutputPath(effectiveOpts.downloadArtifactsDir, {
+        outputRoot: this.driver.config.outputRoot,
+        isDirectory: true,
+      });
+    }
     if (effectiveOpts.isolation === "temporary" && (effectiveOpts.sessionKey || effectiveOpts.conversationId)) {
       throw new Error(
         "Cannot combine isolation='temporary' with sessionKey or conversationId.",
@@ -2522,12 +2803,14 @@ export class JobManager {
       typeof effectiveOpts.model === "string" && /carbon|argon/i.test(effectiveOpts.model.trim());
     const defaultTimeout =
       feature === "deep_research"
-        ? 600_000
-        : isCarbonModel
-          ? 420_000
-          : feature === "create_image"
-            ? 180_000
-            : 300_000;
+        ? 2_700_000
+        : chatMode === "task"
+          ? 1_800_000
+          : isCarbonModel
+            ? 420_000
+            : feature === "create_image"
+              ? 180_000
+              : 300_000;
     const totalTimeoutMs = effectiveOpts.timeoutMs ?? defaultTimeout;
     const deadline = Date.now() + totalTimeoutMs;
 
@@ -2587,6 +2870,7 @@ export class JobManager {
       const sessionEligibleForFast =
         !askOpts.sessionKey || !existingSession || Boolean(existingSession.rpcCursor);
       const canTryFast =
+        chatMode !== "task" &&
         !reuseActiveTab &&
         (feature === "default" || feature === "create_image") &&
         !askOpts.conversationId &&
@@ -2709,6 +2993,8 @@ export class JobManager {
       disposable: domDisposable,
       targetConversationId: requestedConversationId(opts.conversationId),
       lastClientActivityAt: now,
+      chatMode,
+      taskApproval: taskApprovalPolicy,
       feature,
       isolation,
       temporaryActive: false,
@@ -2729,6 +3015,7 @@ export class JobManager {
       saveToFile: opts.saveToFile,
       overwriteSaveFile: Boolean(opts.overwriteSaveFile),
       downloadImagesDir: opts.downloadImagesDir,
+      downloadArtifactsDir: opts.downloadArtifactsDir,
       includeImagesInline: Boolean(opts.includeImagesInline),
       maxResponseChars: resolveDefaultMaxResponseChars(opts),
       session: {
@@ -2827,6 +3114,7 @@ export class JobManager {
           };
         }
 
+        let reusedExistingSession = false;
         // Resolve target conversation / isolation
         if (isolation === "temporary") {
           if (opts.model) {
@@ -2867,6 +3155,7 @@ export class JobManager {
           const res = await this.driver.startNewChat({
             temporary: false,
             authUser: opts.authUser,
+            ...(chatMode === "task" ? { mode: "task" as const } : {}),
           });
           if (res.gateSnapshot) {
             releasePreSubmit();
@@ -2880,6 +3169,7 @@ export class JobManager {
             releasePreSubmit();
             return { ok: false, session: res.gateSnapshot };
           }
+          reusedExistingSession = true;
         } else if (opts.sessionKey) {
           const existing = await this.sessionStore.get(opts.sessionKey);
           let needFreshSession = !existing;
@@ -2892,6 +3182,7 @@ export class JobManager {
                 releasePreSubmit();
                 return { ok: false, session: res.gateSnapshot };
               }
+              reusedExistingSession = true;
             } catch (openErr) {
               const openMsg = openErr instanceof Error ? openErr.message : String(openErr);
               if (openMsg.includes("CONVERSATION_NOT_FOUND:")) {
@@ -2907,6 +3198,7 @@ export class JobManager {
             const res = await this.driver.startNewChat({
               temporary: false,
               authUser: opts.authUser,
+              ...(chatMode === "task" ? { mode: "task" as const } : {}),
             });
             if (res.gateSnapshot) {
               releasePreSubmit();
@@ -2915,28 +3207,52 @@ export class JobManager {
           }
         }
 
-        if (opts.model && isolation !== "temporary") {
-          const res = await this.driver.selectModel(opts.model);
-          if (res.gateSnapshot) {
-            releasePreSubmit();
-            return { ok: false, session: res.gateSnapshot };
+        const prepareFreshComposer = async () => {
+          if (chatMode === "task" && !reusedExistingSession) {
+            if (typeof this.driver.setChatMode !== "function") {
+              throw new Error(
+                "TASK_MODE_UNSUPPORTED: Active driver does not support /app Task mode switching. Refusing to silently fall back to Chat mode.",
+              );
+            }
+            const modeRes = await this.driver.setChatMode("task");
+            if (modeRes.gateSnapshot) {
+              return { gateSnapshot: modeRes.gateSnapshot };
+            }
+            if (!modeRes.verified || modeRes.mode !== "task") {
+              throw new Error(
+                "TASK_MODE_SWITCH_FAILED: Gemini /app Task mode could not be confirmed active. Refusing to silently fall back to Chat mode.",
+              );
+            }
+            job.session = { ...job.session, chatMode: "task" };
           }
-        }
 
-        if (feature !== "default") {
-          const res = await this.driver.setFeature(feature);
-          if (res.gateSnapshot) {
-            releasePreSubmit();
-            return { ok: false, session: res.gateSnapshot };
+          if (opts.model && isolation !== "temporary") {
+            const res = await this.driver.selectModel(opts.model);
+            if (res.gateSnapshot) {
+              return { gateSnapshot: res.gateSnapshot };
+            }
           }
-        }
 
-        if (preparedFiles.length > 0) {
-          const res = await this.driver.uploadFiles(preparedFiles);
-          if (res.gateSnapshot) {
-            releasePreSubmit();
-            return { ok: false, session: res.gateSnapshot };
+          if (feature !== "default") {
+            const res = await this.driver.setFeature(feature);
+            if (res.gateSnapshot) {
+              return { gateSnapshot: res.gateSnapshot };
+            }
           }
+
+          if (preparedFiles.length > 0) {
+            const res = await this.driver.uploadFiles(preparedFiles);
+            if (res.gateSnapshot) {
+              return { gateSnapshot: res.gateSnapshot };
+            }
+          }
+          return { gateSnapshot: undefined };
+        };
+
+        const initialPrep = await prepareFreshComposer();
+        if (initialPrep.gateSnapshot) {
+          releasePreSubmit();
+          return { ok: false, session: initialPrep.gateSnapshot };
         }
 
         const cancelledBeforeSubmit = checkCancelledBeforeSubmit();
@@ -2946,7 +3262,79 @@ export class JobManager {
           askOpts.skillSpec && !askOpts.conversationId && !fastCheck.existingSession
             ? `<system_skill name="${String(askOpts.skillSpec.name || "skill").replace(/[<>"'\r\n]/g, "").trim() || "skill"}">\n${askOpts.skillSpec.prompt.trim()}\n</system_skill>\n\n${askOpts.prompt}`
             : askOpts.prompt;
-        const submitRes = await this.driver.submitPrompt(domPrompt);
+        let submitRes: Awaited<ReturnType<GeminiDriver["submitPrompt"]>>;
+        try {
+          submitRes = await this.driver.submitPrompt(domPrompt);
+        } catch (submitErr) {
+          const submitMsg = errorMessage(submitErr);
+          const isConfirmedNoSubmit =
+            /Gemini composer did not submit the prompt in the background tab/i.test(submitMsg);
+          // Fail closed: require explicit stream=0 telemetry (refuse replay on legacy content.js
+          // errors lacking stream=, e.g. during post-switch mixed-version windows).
+          // Note: content.js derives stream= from PerformanceResourceTiming (responseEnd-only),
+          // so an in-flight StreamGenerate POST may still report stream=0 until a MAIN-world
+          // request-start counter is added in a future iteration; postFailSession/postFailProbe
+          // provide the secondary guard against duplicate submission.
+          const hasConfirmedZeroStream = /\bstream=0\b/i.test(submitMsg);
+          const canRecoverColdFreshTab =
+            isConfirmedNoSubmit &&
+            hasConfirmedZeroStream &&
+            !reusedExistingSession &&
+            !opts.conversationId &&
+            !job.previousConversationId &&
+            isolation !== "temporary" &&
+            !checkCancelledBeforeSubmit();
+          if (!canRecoverColdFreshTab) {
+            throw submitErr;
+          }
+
+          // Strict zero-submission safety check before single clean-tab recovery (never duplicate a sent turn)
+          const postFailSession = await this.driver
+            .inspectSession({ ensureOpen: false })
+            .catch(() => null);
+          if (
+            !postFailSession ||
+            isGatedSession(postFailSession) ||
+            postFailSession.status === "generating" ||
+            (postFailSession.conversationId &&
+              postFailSession.conversationId !== job.previousConversationId)
+          ) {
+            throw submitErr;
+          }
+          let postFailProbe: StreamProbe | null = null;
+          if (typeof this.driver.probeStream === "function") {
+            postFailProbe = await this.driver.probeStream().catch(() => null);
+          } else if (typeof this.driver.pollTurnState === "function") {
+            postFailProbe = (await this.driver.pollTurnState().catch(() => null))?.probe ?? null;
+          }
+          if (
+            !postFailProbe ||
+            postFailProbe.userCount > 0 ||
+            postFailProbe.responseCount > 0 ||
+            postFailProbe.stopVisible ||
+            postFailProbe.busyVisible
+          ) {
+            throw submitErr;
+          }
+
+          const resetRes = await this.driver.startNewChat({
+            temporary: false,
+            authUser: opts.authUser,
+            ...(chatMode === "task" ? { mode: "task" } : {}),
+          });
+          if (resetRes.gateSnapshot) {
+            releasePreSubmit();
+            return { ok: false, session: resetRes.gateSnapshot };
+          }
+          const retryPrep = await prepareFreshComposer();
+          if (retryPrep.gateSnapshot) {
+            releasePreSubmit();
+            return { ok: false, session: retryPrep.gateSnapshot };
+          }
+          const cancelledBeforeRetry = checkCancelledBeforeSubmit();
+          if (cancelledBeforeRetry) return cancelledBeforeRetry;
+          submitRes = await this.driver.submitPrompt(domPrompt);
+        }
         if (submitRes.gateSnapshot) {
           releasePreSubmit();
           return { ok: false, session: submitRes.gateSnapshot };
@@ -2971,7 +3359,9 @@ export class JobManager {
         if (!wait) {
           if (
             (job.feature === "deep_research" && job.researchPlanAction === "auto_confirm") ||
-            Boolean(job.saveToFile)
+            job.chatMode === "task" ||
+            Boolean(job.saveToFile) ||
+            Boolean(job.downloadArtifactsDir)
           ) {
             this.startBackgroundAutoDriver(job);
           }
@@ -2979,12 +3369,37 @@ export class JobManager {
         }
 
         const remainingTimeoutMs = Math.max(5_000, deadline - Date.now());
+        const syncWaitCapMs = opts.syncWaitCapMs ?? SYNC_WAIT_SOFT_CAP_MS;
+        const shouldHandOffToAsync =
+          (job.chatMode === "task" || job.feature === "deep_research") &&
+          syncWaitCapMs > 0 &&
+          remainingTimeoutMs > syncWaitCapMs;
         const snapshot = await this.pollJob(jobId, {
           action: "poll",
-          waitMs: remainingTimeoutMs,
+          waitMs: shouldHandOffToAsync ? syncWaitCapMs : remainingTimeoutMs,
           maxResponseChars: job.maxResponseChars,
-          timeoutOnDeadline: true,
+          timeoutOnDeadline: !shouldHandOffToAsync,
         });
+
+        if (shouldHandOffToAsync && snapshot.status === "running") {
+          if (!job.drCloudDetached) {
+            this.startBackgroundAutoDriver(job);
+          }
+          return {
+            ok: true,
+            handedOffToAsync: true,
+            note: `Task is still running after ${Math.round(syncWaitCapMs / 1000)}s and was handed off to async mode to avoid host timeouts. Continue with gemini_poll(jobId="${jobId}", waitMs=30000) or gemini-bridge poll ${jobId} --wait-ms 30000.`,
+            job: snapshot,
+          };
+        }
+
+        if (snapshot.status === "awaiting_task_approval") {
+          return {
+            ok: false,
+            note: `TASK_APPROVAL_REQUIRED: ${snapshot.taskApproval?.prompt || "Gemini Task requires approval before continuing."}`,
+            job: snapshot,
+          };
+        }
 
         return {
           ok: snapshot.status === "completed" || snapshot.status === "awaiting_research_plan",
@@ -3014,7 +3429,7 @@ export class JobManager {
   async pollJob(
     requestedJobId: string | undefined,
     opts: {
-      action?: "poll" | "confirm_research_plan" | "cancel";
+      action?: "poll" | "confirm_research_plan" | "approve_task_once" | "cancel";
       waitMs?: number;
       maxResponseChars?: number;
       timeoutOnDeadline?: boolean;
@@ -3137,9 +3552,15 @@ export class JobManager {
             const msg = errorMessage(err);
             if (msg.includes("FAST_CANCELLED:")) {
               job.status = "stopped";
-            } else if (msg.includes("FAST_TIMEOUT:") || /aborted/i.test(msg)) {
+            } else if (
+              msg.includes("FAST_TIMEOUT:") ||
+              /Extension RPC .*timed out/i.test(msg) ||
+              /heartbeat timed out/i.test(msg) ||
+              /aborted/i.test(msg)
+            ) {
               job.status = "timed_out";
               job.error = msg;
+              await this.preserveConversationOnTimeout(job, cursor.conversationId, cursor.authUser);
             } else if (msg.includes("QUOTA_LIMITED:")) {
               job.status = "quota_limited";
               job.error = msg;
@@ -3148,7 +3569,7 @@ export class JobManager {
               job.error = msg;
             }
             job.updatedAt = Date.now();
-            if (job.disposable && job.remoteConversationId) {
+            if (job.status !== "timed_out" && job.disposable && job.remoteConversationId) {
               await this.finalizeJobCleanup(job);
             }
           } finally {
@@ -3178,7 +3599,10 @@ export class JobManager {
             if (job.stopController.signal.aborted || isTerminalJobStatus(job.status)) {
               return this.formatSnapshot(job, opts.maxResponseChars);
             }
-            let res = await this.driver.confirmResearchPlan();
+            let res: { confirmed: boolean; gateSnapshot?: SessionSnapshot } =
+              job.drPlanConfirmed
+                ? { confirmed: true }
+                : await this.driver.confirmResearchPlan();
             if (job.stopPromise) return job.stopPromise;
             if (res.gateSnapshot) {
               job.session = res.gateSnapshot;
@@ -3187,54 +3611,175 @@ export class JobManager {
               await this.finishDomJob(job);
               return this.formatSnapshot(job, opts.maxResponseChars);
             }
-            if (!res.confirmed && job.feature === "deep_research" && job.status === "awaiting_research_plan") {
-              const confirmMsg = job.drConfirmQuery || "Start research";
-              const submitRes = await this.driver.submitPrompt(confirmMsg).catch(() => null);
-              if (submitRes?.gateSnapshot) {
-                job.session = submitRes.gateSnapshot;
-                job.status = "gated";
-                job.updatedAt = Date.now();
-                await this.finishDomJob(job);
-                return this.formatSnapshot(job, opts.maxResponseChars);
+            if (
+              !res.confirmed &&
+              job.feature === "deep_research" &&
+              !job.drPlanConfirmed &&
+              !job.drCloudDetached
+            ) {
+              let canSubmitConfirmFallback = job.status === "awaiting_research_plan";
+              let confirmMsg = job.drConfirmQuery || "Start research";
+              if (!canSubmitConfirmFallback && job.status === "running") {
+                const turnState = await this.driver.pollTurnState().catch(() => null);
+                if (job.stopPromise) return job.stopPromise;
+                if (turnState?.session && isGatedSession(turnState.session)) {
+                  job.session = turnState.session;
+                  job.status = "gated";
+                  job.updatedAt = Date.now();
+                  await this.finishDomJob(job);
+                  return this.formatSnapshot(job, opts.maxResponseChars);
+                }
+                const probe = turnState?.probe;
+                if (probe && !probe.stopVisible && !probe.busyVisible) {
+                  let sawServerTurn = false;
+                  if (
+                    typeof this.driver.fastGetConversation === "function" &&
+                    this.driver.config?.appUrl?.startsWith("https://gemini.google.com") &&
+                    (!probe.researchPlanVisible || !job.drConfirmQuery)
+                  ) {
+                    const cid = job.remoteConversationId || job.session.conversationId;
+                    if (cid) {
+                      const conv = await this.driver
+                        .fastGetConversation({
+                          conversationId: cid,
+                          lastNTurns: 6,
+                          authUser: job.authUser,
+                          includeThoughts: job.includeThoughts,
+                        })
+                        .catch(() => null);
+                      if (job.stopPromise) return job.stopPromise;
+                      if (conv) {
+                        if (conv.turns.length >= 2) {
+                          sawServerTurn = true;
+                          job.drPlanConfirmed = true;
+                          job.drConfirmedAt = Date.now() - 2_000;
+                          job.stableSince = null;
+                          job.updatedAt = Date.now();
+                          res = { confirmed: true };
+                        } else if (conv.turns.length === 1) {
+                          sawServerTurn = true;
+                          const t0 = conv.turns[0];
+                          const t0Text = (t0.assistantMarkdown || "").trim();
+                          const detected = detectDeepResearchPlanText(t0Text);
+                          if (t0.researchPlan || detected.matched || probe.researchPlanVisible) {
+                            confirmMsg =
+                              job.drConfirmQuery ||
+                              t0.researchPlan?.confirmQuery ||
+                              (DR_PLAN_ZH_RE.test(t0Text) ? "开始研究" : "Start research");
+                            job.drConfirmQuery = confirmMsg;
+                            canSubmitConfirmFallback = true;
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if (!res.confirmed && !sawServerTurn && probe.researchPlanVisible) {
+                    canSubmitConfirmFallback = true;
+                  }
+                }
               }
-              if (submitRes) {
-                res = { confirmed: true };
+              if (!res.confirmed && canSubmitConfirmFallback) {
+                const submitRes = await this.driver.submitPrompt(confirmMsg).catch(() => null);
+                if (job.stopPromise) return job.stopPromise;
+                if (submitRes?.gateSnapshot) {
+                  job.session = submitRes.gateSnapshot;
+                  job.status = "gated";
+                  job.updatedAt = Date.now();
+                  await this.finishDomJob(job);
+                  return this.formatSnapshot(job, opts.maxResponseChars);
+                }
+                if (submitRes) {
+                  res = { confirmed: true };
+                }
               }
             }
             if (res.confirmed) {
               job.status = "running";
               job.stableSince = null;
               job.drPlanConfirmed = true;
-              job.drConfirmedAt = Date.now();
+              job.drConfirmedAt = job.drConfirmedAt ?? Date.now();
               job.updatedAt = Date.now();
               if (waitMs === 0) {
                 this.startBackgroundAutoDriver(job);
+                return this.formatSnapshot(job, opts.maxResponseChars);
               }
             }
           });
           if (result) return result;
         }
 
+        let approvedTaskOnce = false;
+        if (action === "approve_task_once") {
+          const approvalResult = await this.withPollLock(job, async () => {
+            if (job.stopPromise) return job.stopPromise;
+            if (job.stopController.signal.aborted || isTerminalJobStatus(job.status)) {
+              return this.formatSnapshot(job, opts.maxResponseChars);
+            }
+            if (typeof this.driver.handleTaskApproval !== "function") {
+              throw new Error("Active driver does not support handleTaskApproval.");
+            }
+            const res = await this.driver.handleTaskApproval("allow_once");
+            if (job.stopPromise) return job.stopPromise;
+            if (res.gateSnapshot) {
+              job.session = res.gateSnapshot;
+              job.status = "gated";
+              job.updatedAt = Date.now();
+              await this.finishDomJob(job);
+              return this.formatSnapshot(job, opts.maxResponseChars);
+            }
+            if (res.acted) {
+              approvedTaskOnce = true;
+              job.status = "running";
+              job.awaitingTaskApproval = false;
+              job.errorCode = undefined;
+              job.error = undefined;
+              job.stableSince = null;
+              job.startedStreaming = true;
+              job.lastTaskApprovalClickAt = Date.now();
+              job.updatedAt = Date.now();
+              if (waitMs === 0) {
+                this.startBackgroundAutoDriver(job);
+                return this.formatSnapshot(job, opts.maxResponseChars);
+              }
+            }
+            return undefined;
+          });
+          if (approvalResult) return approvalResult;
+        }
+
+        const tickAction: "poll" | "confirm_research_plan" =
+          action === "confirm_research_plan" ? "confirm_research_plan" : "poll";
+
         while (true) {
           const currentSignal = job.stopController.signal;
           const result = await this.withPollLock(job, () =>
             this.pollJobTick(
               job,
-              action,
+              tickAction,
               deadline,
               waitMs,
               opts.maxResponseChars,
               Boolean(opts.timeoutOnDeadline),
             ));
-          if (result) return result;
+          if (result) {
+            if (
+              approvedTaskOnce &&
+              job.status === "running" &&
+              !job.stopPromise &&
+              !job.autoDriverTimer
+            ) {
+              this.startBackgroundAutoDriver(job);
+            }
+            return result;
+          }
           if (job.drCloudDetached) {
             return this.formatSnapshot(job, opts.maxResponseChars);
           }
 
           const age = Date.now() - job.submittedAt;
           const pollIntervalMs =
-            job.feature === "deep_research"
-              ? (age < 15_000 ? 600 : 1_800)
+            job.feature === "deep_research" || job.chatMode === "task"
+              ? (age < 15_000 ? 600 : 1_500)
               : (age < 10_000 ? 300 : age < 45_000 ? 600 : 1_200);
           const delayMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
           await sleepForPoll(delayMs, currentSignal);
@@ -3342,10 +3887,7 @@ export class JobManager {
   private async runDetachedDeepResearchCloudPoller(job: InternalJobState, cid: string): Promise<void> {
     const placeholderRe =
       /great,\s*i'm on it|ok,\s*starting now|putting your report together|feel free to leave|you can leave this chat|take up to (?:an hour|60 minutes)|as soon as it's ready|starting research|i'll let you know when the research is finished|开始研究|正在研究/i;
-    const hardDeadline = Math.max(
-      job.cloudDeadline ?? Date.now() + 2_700_000,
-      Date.now() + 2_700_000,
-    );
+    const hardDeadline = job.cloudDeadline ?? Date.now() + 2_700_000;
     let lastReportLen = 0;
     let stablePolls = 0;
     let pollIdx = 0;
@@ -3371,8 +3913,21 @@ export class JobManager {
         if (conv && Array.isArray(conv.turns) && conv.turns.length > 0) {
           const latestTurn = conv.turns[conv.turns.length - 1];
           const rawText = (latestTurn?.assistantMarkdown || "").trim();
-          const isPlaceholder = placeholderRe.test(rawText);
-          const isSubstantial = rawText.length >= 400 && !isPlaceholder;
+          const turnArtifacts = Array.isArray(latestTurn?.artifacts) ? latestTurn.artifacts : [];
+          const hasPendingDrArtifact = turnArtifacts.some(
+            (a) => Boolean(a?.artifactId) && (!a.text || a.text.trim().length <= 100),
+          );
+          const hasCompletedDrArtifact = turnArtifacts.some(
+            (a) => a?.kind === "deep_research" && Boolean(a.text && a.text.trim().length > 100),
+          );
+          const isPlaceholder =
+            placeholderRe.test(rawText) ||
+            /^i['’]ve completed your research\b|已完成.*研究/i.test(rawText);
+          const isSubstantial =
+            hasCompletedDrArtifact ||
+            (!hasPendingDrArtifact && rawText.length >= 400 && !isPlaceholder);
+          job.progressStage = "cloud_researching";
+          job.progressTextChars = rawText.length;
 
           if (isSubstantial) {
             if (rawText.length === lastReportLen) {
@@ -3433,10 +3988,8 @@ export class JobManager {
       if (!isTerminalJobStatus(job.status)) {
         job.status = "timed_out";
         job.error = "Deep Research cloud polling timed out before the report finished.";
+        await this.preserveConversationOnTimeout(job, cid);
         job.updatedAt = Date.now();
-        if (job.disposable) {
-          await this.finalizeJobCleanup(job);
-        }
       }
     } catch (err) {
       if (!isTerminalJobStatus(job.status)) {
@@ -3532,8 +4085,81 @@ export class JobManager {
       job.bannerSince = null;
     }
 
+    // Handle 154 / Allow external action confirmation card in Task mode
+    if (probe.taskApprovalVisible) {
+      const cardPrompt =
+        (probe.taskApprovalPrompt || "").trim() ||
+        "Gemini Task paused and is waiting for user approval.";
+      const cardButtons = Array.isArray(probe.taskApprovalButtons)
+        ? probe.taskApprovalButtons
+        : [];
+      const autoCount = job.taskAutoApprovalCount ?? 0;
+      const sinceLastClick = now - (job.lastTaskApprovalClickAt ?? 0);
+      if (
+        job.taskApproval === "auto_allow_once" &&
+        typeof this.driver.handleTaskApproval === "function" &&
+        autoCount < 8 &&
+        sinceLastClick >= 2_000
+      ) {
+        const acted = await this.driver.handleTaskApproval("allow_once").catch(() => ({
+          acted: false,
+        }));
+        if (job.stopPromise) return job.stopPromise;
+        if (acted.acted) {
+          job.taskAutoApprovalCount = autoCount + 1;
+          job.lastTaskApprovalClickAt = Date.now();
+          job.awaitingTaskApproval = false;
+          job.errorCode = undefined;
+          job.error = undefined;
+          job.status = "running";
+          job.stableSince = null;
+          job.startedStreaming = true;
+          job.progressStage = "task_approval_allowed_once";
+          if (now < deadline) return undefined;
+          return this.formatSnapshot(job, maxResponseChars);
+        }
+      }
+
+      const approvalTurnIdx = resolveTurnIndex(
+        probe,
+        job.prevUserCount,
+        job.prevResponseCount,
+        job.prevLastResponseHtmlLength,
+      );
+      if (approvalTurnIdx !== null) {
+        job.turnIndex = approvalTurnIdx;
+        const partialRaw = await this.driver
+          .extractRawTurn(approvalTurnIdx, {
+            includeThoughts: job.includeThoughts,
+            extractImages: false,
+            extractArtifacts: false,
+          })
+          .catch(() => null);
+        if (partialRaw && !job.stopPromise) {
+          job.extracted = finalizeExtraction(partialRaw, job.includeThoughts, job.includeSources);
+        }
+      }
+      await this.syncSessionStore(job);
+      job.status = "awaiting_task_approval";
+      job.awaitingTaskApproval = true;
+      job.taskApprovalPrompt = cardPrompt;
+      job.taskApprovalButtons = cardButtons;
+      job.errorCode = "TASK_APPROVAL_REQUIRED";
+      job.error = `TASK_APPROVAL_REQUIRED: ${cardPrompt}`;
+      job.updatedAt = Date.now();
+      return this.formatSnapshot(job, maxResponseChars);
+    }
+
+    if (job.chatMode === "task") {
+      if (probe.taskGoalStatus) {
+        job.progressStage = probe.taskGoalStatus;
+      } else if (typeof probe.taskStepCount === "number" && probe.taskStepCount > 0) {
+        job.progressStage = `task_steps_${probe.taskStepCount}`;
+      }
+    }
+
     // Handle Deep Research plan checkpoint
-    if (probe.researchPlanVisible) {
+    if (probe.researchPlanVisible && !job.drPlanConfirmed) {
       const targetIdx = resolveTurnIndex(
         probe,
         job.prevUserCount,
@@ -3551,7 +4177,10 @@ export class JobManager {
       }
       await this.syncSessionStore(job);
 
-      if (job.researchPlanAction === "auto_confirm" && action === "poll") {
+      if (
+        (job.researchPlanAction === "auto_confirm" && action === "poll") ||
+        (action === "confirm_research_plan" && !job.drPlanConfirmed)
+      ) {
         const confirmed = await this.driver.confirmResearchPlan();
         if (job.stopPromise) return job.stopPromise;
         if (confirmed.confirmed) {
@@ -3602,13 +4231,12 @@ export class JobManager {
           } else if (conv.turns.length === 1) {
             const t0 = conv.turns[0];
             const t0Text = (t0.assistantMarkdown || "").trim();
-            const hasServerPlan =
-              Boolean(t0.researchPlan) ||
-              (t0Text.length > 0 &&
-                t0Text.length < 300 &&
-                /research plan|plan to tackle|if you need to update it|make changes|研究计划/i.test(t0Text));
+            const detectedPlan = detectDeepResearchPlanText(t0Text);
+            const hasServerPlan = Boolean(t0.researchPlan) || detectedPlan.matched;
             if (hasServerPlan) {
-              const confirmQuery = t0.researchPlan?.confirmQuery || "Start research";
+              const confirmQuery =
+                t0.researchPlan?.confirmQuery ||
+                (DR_PLAN_ZH_RE.test(t0Text) ? "开始研究" : "Start research");
               job.drConfirmQuery = confirmQuery;
               const planLines: string[] = [];
               if (t0.researchPlan?.title) planLines.push(`## ${t0.researchPlan.title}`);
@@ -3627,11 +4255,21 @@ export class JobManager {
                 images: [],
               };
               await this.syncSessionStore(job);
-              if (job.researchPlanAction === "auto_confirm" && action === "poll") {
+              if (
+                (job.researchPlanAction === "auto_confirm" && action === "poll") ||
+                (action === "confirm_research_plan" && !job.drPlanConfirmed)
+              ) {
                 let confirmed = (await this.driver.confirmResearchPlan().catch(() => ({ confirmed: false }))).confirmed;
                 if (!confirmed) {
                   const submitRes = await this.driver.submitPrompt(confirmQuery).catch(() => null);
-                  if (submitRes && !submitRes.gateSnapshot) {
+                  if (submitRes?.gateSnapshot) {
+                    job.session = submitRes.gateSnapshot;
+                    job.status = "gated";
+                    job.updatedAt = Date.now();
+                    await this.finishDomJob(job);
+                    return this.formatSnapshot(job, maxResponseChars);
+                  }
+                  if (submitRes) {
                     confirmed = true;
                   }
                 }
@@ -3698,7 +4336,9 @@ export class JobManager {
     }
 
     if (job.startedStreaming) {
-      const isBusy = probe.stopVisible || probe.busyVisible;
+      const taskGoalStillWorking =
+        job.chatMode === "task" && isTaskGoalStatusActive(probe.taskGoalStatus);
+      const isBusy = probe.stopVisible || probe.busyVisible || taskGoalStillWorking;
       if (targetIdx === null) {
         job.stableSince = null;
         if (
@@ -3723,19 +4363,36 @@ export class JobManager {
             job.stableSince = now;
           }
           const nodeQuietMs = now - job.stableSince;
+          let requiredQuiescenceMs = quiescenceMs;
+          if (job.chatMode === "task") {
+            const goalText = (probe.taskGoalStatus || "").trim();
+            const goalCompleted =
+              /(?:complete|completed|done|finished|task complete|已完成|完成)/i.test(goalText) &&
+              !isTaskGoalStatusActive(goalText);
+            if (goalCompleted && probe.actionBarVisible) {
+              requiredQuiescenceMs = Math.max(quiescenceMs, 4_000);
+            } else if (probe.actionBarVisible) {
+              requiredQuiescenceMs = Math.max(quiescenceMs, 6_000);
+            } else {
+              requiredQuiescenceMs = Math.max(quiescenceMs, 12_000);
+            }
+          }
           const domQuietOk =
-            probe.quietElapsedMs === undefined || probe.quietElapsedMs >= quiescenceMs * 0.7;
+            probe.quietElapsedMs === undefined ||
+            probe.quietElapsedMs >= requiredQuiescenceMs * 0.7;
 
-          if (nodeQuietMs >= quiescenceMs && domQuietOk) {
+          if (nodeQuietMs >= requiredQuiescenceMs && domQuietOk) {
             if (job.stopPromise) return job.stopPromise;
             const wantImages = Boolean(
               job.downloadImagesDir ||
                 job.includeImagesInline ||
                 job.feature === "create_image",
             );
+            const wantArtifacts = Boolean(job.downloadArtifactsDir);
             const raw = await this.driver.extractRawTurn(targetIdx, {
               includeThoughts: job.includeThoughts,
               extractImages: wantImages,
+              extractArtifacts: wantArtifacts,
             });
             if (job.stopPromise) return job.stopPromise;
             job.extracted = finalizeExtraction(raw, job.includeThoughts, job.includeSources);
@@ -3750,10 +4407,11 @@ export class JobManager {
               job.feature === "deep_research" &&
               job.drPlanConfirmed &&
               !job.drCloudDetached &&
-              job.extracted.markdown.length < 400 &&
-              /great,\s*i'm on it|ok,\s*starting now|putting your report together|feel free to leave|you can leave this chat|take up to (?:an hour|60 minutes)|as soon as it's ready|starting research|i'll let you know when the research is finished|开始研究|正在研究/i.test(
+              job.extracted.markdown.length < 500 &&
+              (/great,\s*i'm on it|ok,\s*starting now|putting your report together|feel free to leave|you can leave this chat|take up to (?:an hour|60 minutes)|as soon as it's ready|starting research|i'll let you know when the research is finished|开始研究|正在研究/i.test(
                 job.extracted.markdown,
-              )
+              ) ||
+                isLikelyAsyncKickoffPreamble(job.extracted.markdown))
             ) {
               job.drLastDetachCheckAt = 0;
               job.drConfirmedAt = Math.min(job.drConfirmedAt ?? now, now - 2_000);
@@ -3763,6 +4421,107 @@ export class JobManager {
               }
               job.stableSince = null;
               return undefined;
+            }
+
+            // Cross-check hNvQHb & debounce async kickoff preambles in Task / Deep Research DOM mode
+            if (job.chatMode === "task" || job.feature === "deep_research") {
+              const checkCid = job.remoteConversationId || job.session.conversationId;
+              const extractedMd = job.extracted.markdown.trim();
+              const looksLikeDrShortNotice =
+                job.feature === "deep_research" &&
+                (extractedMd.length < 500 ||
+                  /i['’]ve completed your research|已完成.*研究/i.test(extractedMd));
+              const looksLikeKickoff = isLikelyAsyncKickoffPreamble(extractedMd);
+              if (
+                checkCid &&
+                typeof this.driver.fastGetConversation === "function" &&
+                (looksLikeKickoff || looksLikeDrShortNotice || job.chatMode === "task")
+              ) {
+                const conv = await this.driver
+                  .fastGetConversation({
+                    conversationId: checkCid,
+                    lastNTurns: 5,
+                    authUser: job.authUser,
+                    includeThoughts: job.includeThoughts,
+                  })
+                  .catch(() => null);
+                if (conv && !job.stopPromise && !job.stopController.signal.aborted) {
+                  if (conv.inProgress) {
+                    job.progressStage =
+                      job.feature === "deep_research" ? "cloud_researching" : "task_cloud_running";
+                    job.kickoffPreambleFirstSeenAt = undefined;
+                    job.stableSince = null;
+                    return undefined;
+                  }
+                  const latestTurn =
+                    Array.isArray(conv.turns) && conv.turns.length > 0
+                      ? conv.turns[conv.turns.length - 1]
+                      : null;
+                  const turnArts = Array.isArray(latestTurn?.artifacts) ? latestTurn.artifacts : [];
+                  const hasPendingDrArt =
+                    job.feature === "deep_research" &&
+                    turnArts.some(
+                      (a) => Boolean(a?.artifactId) && (!a.text || a.text.trim().length <= 100),
+                    );
+                  if (hasPendingDrArt) {
+                    if (job.drPlanConfirmed && !job.drCloudDetached) {
+                      job.drLastDetachCheckAt = 0;
+                      job.drConfirmedAt = Math.min(job.drConfirmedAt ?? now, now - 2_000);
+                      const detached = await this.tryDetachDeepResearchToCloud(job);
+                      if (detached) return undefined;
+                    }
+                    job.progressStage = "cloud_researching";
+                    job.stableSince = null;
+                    return undefined;
+                  }
+                  const latestMd = cleanFastMarkdown(latestTurn?.assistantMarkdown || "");
+                  if (
+                    latestMd.length > extractedMd.length + 120 &&
+                    !isLikelyAsyncKickoffPreamble(latestMd) &&
+                    (looksLikeDrShortNotice || looksLikeKickoff)
+                  ) {
+                    const hydratedThoughts =
+                      job.includeThoughts && latestTurn?.thoughts
+                        ? stripGeminiCites(latestTurn.thoughts).trim()
+                        : job.extracted.thoughts;
+                    job.extracted = {
+                      ...job.extracted,
+                      markdown: latestMd,
+                      plainText: latestMd,
+                      ...(hydratedThoughts ? { thoughts: hydratedThoughts } : {}),
+                      codeBlocks: extractCodeBlocksFromMarkdown(latestMd),
+                      sources: job.includeSources
+                        ? (latestTurn?.sources?.length ? latestTurn.sources : job.extracted.sources)
+                        : [],
+                    };
+                  }
+                }
+              }
+
+              if (isLikelyAsyncKickoffPreamble(job.extracted.markdown)) {
+                const kickoffGraceMs = Math.min(45_000, Math.max(quiescenceMs * 25, 1_000));
+                if (job.kickoffPreambleFirstSeenAt === undefined) {
+                  job.kickoffPreambleFirstSeenAt = now;
+                }
+                if (now - job.kickoffPreambleFirstSeenAt < kickoffGraceMs && now < deadline) {
+                  job.progressStage = "awaiting_background_steps";
+                  job.stableSince = null;
+                  return undefined;
+                }
+                job.suspiciousShortReply = true;
+                job.disposable = false;
+                const preservedCid = job.remoteConversationId || job.session.conversationId;
+                if (preservedCid) {
+                  job.remoteConversationId = preservedCid;
+                  job.session = { ...job.session, conversationId: preservedCid };
+                }
+                job.cleanup = { policy: "keep", remoteDeleted: false };
+                job.uiBanner =
+                  "Gemini returned a short async kickoff preamble without subsequent output within the grace window. Remote conversation was preserved instead of auto-deleted" +
+                  (preservedCid
+                    ? `—continue reading later via 'gemini-bridge read ${preservedCid}' or gemini_get_conversation(conversationId="${preservedCid}").`
+                    : ".");
+              }
             }
 
             if (job.disposable && !job.remoteConversationId) {
@@ -3787,7 +4546,12 @@ export class JobManager {
     }
 
     await this.syncSessionStore(job);
-    const phase1StallMs = job.feature === "deep_research" || job.hasFiles ? 90_000 : 45_000;
+    const phase1StallMs =
+      job.chatMode === "task"
+        ? 120_000
+        : job.feature === "deep_research" || job.hasFiles
+          ? 90_000
+          : 45_000;
     const stalledPhase1 = waitMs > 0 && !job.startedStreaming && now >= job.submittedAt + phase1StallMs;
     const cloudTimedOut = Boolean(job.cloudDeadline && now >= job.cloudDeadline);
     if (now >= deadline || stalledPhase1 || cloudTimedOut) {
@@ -3809,12 +4573,20 @@ export class JobManager {
         }
         job.status = timeoutOnDeadline || stalledPhase1 || cloudTimedOut ? "timed_out" : "running";
         if (job.status === "timed_out") {
-          if (job.disposable && (probe.stopVisible || probe.busyVisible)) {
-            await this.driver.stopGeneration().catch(() => {});
-            await this.finishDomJob(job);
-          } else if (job.disposable || (!probe.stopVisible && !probe.busyVisible)) {
-            await this.finishDomJob(job);
+          if (!job.remoteConversationId && !job.session.conversationId) {
+            const latest = await this.driver.inspectSession({ ensureOpen: false }).catch(() => null);
+            if (latest) this.observeDomSession(job, latest);
           }
+          if (!job.error) {
+            job.error = stalledPhase1
+              ? "Timed out waiting for Gemini response to start."
+              : "Gemini task timed out before completion.";
+          }
+          const preservedCid = await this.preserveConversationOnTimeout(job);
+          if (!preservedCid && job.disposable && (probe.stopVisible || probe.busyVisible)) {
+            await this.driver.stopGeneration().catch(() => {});
+          }
+          await this.finishDomJob(job);
         }
       }
       job.updatedAt = Date.now();

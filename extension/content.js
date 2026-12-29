@@ -84,7 +84,32 @@
       ".response-pending",
       ".thinking-indicator",
       "deep-research-progress",
+      "gem-processing-card.processing",
+      "gem-processing-card.gem-shimmer-active",
+      "thinking-overlay",
+      "spark-thinking-steps thinking-dots-animation",
+      "thinking-dots-animation",
+      "spark-thinking-steps mat-progress-bar",
+      "spark-thinking-steps mat-progress-spinner",
+      "remy-goal-status-footer mat-progress-bar",
+      "remy-goal-status-footer mat-progress-spinner",
       '[data-test-id="generating-indicator"]',
+    ],
+    chatModeControls: [
+      "chat-spark-toggle button",
+      "gem-segmented-button button",
+      "button.gem-segmented-button-action",
+      "gem-segmented-button-row button",
+    ],
+    taskApprovalContainers: [
+      "spark-waiting-for-user-banner",
+      "remy-confirmation-card-v2",
+      "gem-banner.remy-confirmation-card-v2",
+      "tool-call-confirmation",
+      "tool-approval-card",
+      '[data-test-id*="tool-approval"]',
+      '[data-test-id*="permission-request"]',
+      '[role="alertdialog"]',
     ],
     researchPlanButton: [
       '[data-test-id="start-research-button"]',
@@ -214,17 +239,39 @@
       "uploader-file-preview",
       ".attachment-preview-wrapper > *",
       ".file-preview",
+      "file-preview-chip",
+      "gem-attachment-chip",
+      "attachment-chip",
+      "file-attachment-chip",
+      "file-chip",
+      "spark-file-chip",
+      "remy-file-preview",
       '[data-test-id="file-preview"]',
+      '[data-test-id*="file-preview" i]',
+      '[data-test-id*="attachment-preview" i]',
+      '[data-test-id*="uploaded-file" i]',
       "cancel-upload-button",
       'uploader-file-preview button[aria-label^="close " i]',
       '.file-preview-container button[aria-label^="close " i]',
       'button[data-test-id="cancel-button"][aria-label*="Remove" i]',
       'button[aria-label*="Remove file" i]',
+      'button[aria-label*="Remove attachment" i]',
+      '[role="button"][aria-label*="Remove attachment" i]',
       'button[aria-label*="移除文件" i]',
+      'button[aria-label*="移除附件"]',
+      '[role="button"][aria-label*="移除附件"]',
+      'button[aria-label*="Cancel upload" i]',
+      'button[aria-label*="取消上传"]',
+      'button[aria-label*="Delete attachment" i]',
+      'button[aria-label*="删除附件"]',
+      'button[aria-label*="Delete file" i]',
+      'button[aria-label*="删除文件"]',
       'xap-deferred-uploader [aria-label*="Remove" i]',
       'uploader [aria-label*="Remove" i]',
       'input-area-v2 [aria-label*="Remove file" i]',
       'input-area-v2 [aria-label*="移除" i]',
+      'input-container [aria-label*="Remove file" i]',
+      'input-container [aria-label*="移除" i]',
     ],
     uploadSpinner: [
       "uploader-file-preview mat-progress-spinner",
@@ -293,7 +340,16 @@
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ["aria-busy", "aria-disabled", "disabled", "class", "aria-checked", "aria-expanded"],
+      attributeFilter: [
+        "aria-busy",
+        "aria-disabled",
+        "disabled",
+        "class",
+        "aria-checked",
+        "aria-expanded",
+        "aria-pressed",
+        "aria-selected",
+      ],
     });
   }
 
@@ -470,7 +526,16 @@
           subtree: true,
           characterData: true,
           attributes: true,
-          attributeFilter: ["aria-busy", "aria-disabled", "disabled", "class", "aria-checked", "aria-expanded"],
+          attributeFilter: [
+            "aria-busy",
+            "aria-disabled",
+            "disabled",
+            "class",
+            "aria-checked",
+            "aria-expanded",
+            "aria-pressed",
+            "aria-selected",
+          ],
         });
       }
 
@@ -552,6 +617,34 @@
     if (last === undefined) {
       last = readTurnElements(SELECTORS.modelResponse).at(-1) || null;
     }
+    // Once Turn 2 has mounted an immersive/processing research card on the latest turn,
+    // never match an older Turn 1 confirmation widget still present in scrollback.
+    if (
+      last &&
+      typeof last.querySelector === "function" &&
+      last.querySelector("immersive-entry-chip, gem-processing-card, deep-research-immersive-entry-point") &&
+      !last.querySelector("deep-research-confirmation-widget")
+    ) {
+      return null;
+    }
+    const modelRespSel = SELECTORS.modelResponse.join(", ");
+    const belongsToOlderTurn = (el) => {
+      if (!last || typeof el?.closest !== "function") return false;
+      const hostTurn = el.closest(modelRespSel);
+      return Boolean(hostTurn && hostTurn !== last);
+    };
+    const unwrapConfirmControl = (el) => {
+      if (!el) return null;
+      if ((el.tagName || "").toUpperCase() !== "BUTTON" && typeof el.querySelector === "function") {
+        const inner = el.querySelector("button");
+        if (inner) {
+          return isVisible(inner) && !inner.disabled && inner.getAttribute("aria-disabled") !== "true"
+            ? inner
+            : null;
+        }
+      }
+      return el;
+    };
     const scopes = [];
     if (last) {
       scopes.push(last);
@@ -564,13 +657,18 @@
     }
     const widgetSelectors = [
       ...SELECTORS.researchPlanButton,
+      'deep-research-confirmation-widget [data-test-id="confirm-button"] button',
       'deep-research-confirmation-widget [data-test-id="confirm-button"]',
       'deep-research-confirmation-widget button[data-test-id*="confirm" i]',
     ];
     for (const scope of scopes) {
-      const direct = queryFirstVisible(widgetSelectors, scope);
-      if (direct && !direct.disabled && direct.getAttribute("aria-disabled") !== "true") {
-        return direct;
+      const direct = queryFirstVisible(widgetSelectors, scope, (el) => {
+        if (belongsToOlderTurn(el)) return false;
+        const target = unwrapConfirmControl(el);
+        return Boolean(target && !target.disabled && target.getAttribute("aria-disabled") !== "true");
+      });
+      if (direct) {
+        return unwrapConfirmControl(direct);
       }
       const btnQuery =
         scope === document
@@ -578,6 +676,7 @@
           : "button, deep-research-confirmation-widget button";
       const buttons = scope.querySelectorAll(btnQuery);
       for (const btn of buttons) {
+        if (belongsToOlderTurn(btn)) continue;
         if (!isVisible(btn) || btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
         const label = [
           btn.getAttribute?.("aria-label") || "",
@@ -589,7 +688,7 @@
           .trim();
         if (
           label.length <= 64 &&
-          /(?:\bstart\s+research\b|\bconfirm\s+plan\b|开始研究|确认研究计划)/i.test(label)
+          /(?:\bstart\s+research\b|\bconfirm\s+plan\b|开始研究|开始深度研究|确认研究计划|确认方案)/i.test(label)
         ) {
           return btn;
         }
@@ -621,9 +720,297 @@
     return (last.textContent || "").trim().length;
   }
 
-  function getLastResponseBusy(last, stopVisible) {
+  const TASK_APPROVAL_ALLOW_ONCE_RE =
+    /^(?:allow\s*once|allow\s*this\s*time|仅允许一次|只允许一次|允许一次)$/i;
+  const TASK_APPROVAL_ALWAYS_ALLOW_RE =
+    /^(?:always\s*allow|allow\s*always|始终允许|总是允许|永久允许)$/i;
+  const TASK_APPROVAL_ALLOW_RE =
+    /^(?:allow|approve|run\s*tool|run\s*command|confirm\s*execution|proceed|允许|批准|允许运行|确认运行|允许访问|授予权限)$/i;
+  const TASK_APPROVAL_DENY_RE =
+    /^(?:don['’]?t\s*allow|do\s*not\s*allow|deny|decline|reject|cancel|不允许|拒绝|取消)$/i;
+  const TASK_APPROVAL_TAKEOVER_RE =
+    /^(?:take\s*(?:over|control)(?:\s*task)?|view\s*live|接管(?:任务)?)$/i;
+  const TASK_APPROVAL_EXCLUDED_CLOSEST =
+    ".remy-plan-pill, .follow-up-button, input-area-v2, input-container, user-query, message-actions, bard-sidenav";
+
+  function normalizeControlLabel(el) {
+    if (!el) return "";
+    let raw = "";
+    if (typeof el.cloneNode === "function") {
+      const clone = el.cloneNode(true);
+      if (typeof clone.querySelectorAll === "function") {
+        clone.querySelectorAll("mat-icon, svg, .mat-icon, .google-symbols").forEach((n) => n.remove());
+      }
+      raw = clone.innerText || clone.textContent || "";
+    } else {
+      raw = el.innerText || el.textContent || "";
+    }
+    const text = String(raw || "").replace(/\s+/g, " ").trim();
+    if (text) return text;
+    return String(el.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+  }
+
+  function classifyApprovalButton(el) {
+    const label = normalizeControlLabel(el);
+    const cleaned = label.replace(/[.!?:。！？：]+$/u, "").trim();
+    if (!cleaned || cleaned.length > 48) return null;
+    if (TASK_APPROVAL_ALLOW_ONCE_RE.test(cleaned)) return { el, label: cleaned, kind: "allow_once" };
+    if (TASK_APPROVAL_ALWAYS_ALLOW_RE.test(cleaned)) return { el, label: cleaned, kind: "always_allow" };
+    if (TASK_APPROVAL_DENY_RE.test(cleaned)) return { el, label: cleaned, kind: "deny" };
+    if (TASK_APPROVAL_ALLOW_RE.test(cleaned)) return { el, label: cleaned, kind: "allow" };
+    if (TASK_APPROVAL_TAKEOVER_RE.test(cleaned)) return { el, label: cleaned, kind: "takeover" };
+    return null;
+  }
+
+  function isButtonEnabledAndVisible(btn) {
+    if (!btn || !isVisible(btn)) return false;
+    if (btn.disabled || btn.getAttribute?.("aria-disabled") === "true") return false;
+    if (typeof btn.closest === "function" && btn.closest('[disabled], [aria-disabled="true"], [hidden], [aria-hidden="true"]')) {
+      return false;
+    }
+    return true;
+  }
+
+  function extractCardPromptText(container) {
+    if (!container) return "";
+    if (typeof container.cloneNode === "function") {
+      const clone = container.cloneNode(true);
+      if (typeof clone.querySelectorAll === "function") {
+        clone.querySelectorAll("button, [role='button'], mat-icon, svg").forEach((n) => n.remove());
+      }
+      return String(clone.innerText || clone.textContent || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 600);
+    }
+    return String(container.innerText || container.textContent || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 600);
+  }
+
+  function findTaskApprovalCard(last) {
+    const scopes = [];
+    if (last && typeof last.querySelectorAll === "function") scopes.push(last);
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      scopes.push(document);
+    }
+
+    // 1. Explicit Gemini Spark / Remy waiting banners and confirmation cards
+    for (const scope of scopes) {
+      for (const sel of SELECTORS.taskApprovalContainers) {
+        let nodes = [];
+        try {
+          nodes = Array.from(scope.querySelectorAll(sel));
+        } catch {
+          nodes = [];
+        }
+        for (const node of nodes) {
+          if (!isVisible(node)) continue;
+          if (typeof node.closest === "function" && node.closest(TASK_APPROVAL_EXCLUDED_CLOSEST)) continue;
+          const isWaitingBanner =
+            (node.tagName || "").toLowerCase() === "spark-waiting-for-user-banner" ||
+            (typeof node.matches === "function" && node.matches("spark-waiting-for-user-banner"));
+          const rawBtns =
+            typeof node.querySelectorAll === "function"
+              ? Array.from(node.querySelectorAll('button, [role="button"]')).filter(isButtonEnabledAndVisible)
+              : [];
+          const classified = rawBtns.map(classifyApprovalButton).filter(Boolean);
+          const promptText = extractCardPromptText(node);
+          if (isWaitingBanner && (promptText.length > 0 || classified.length > 0)) {
+            return {
+              container: node,
+              prompt: promptText || "Gemini Task is waiting for user confirmation.",
+              buttons: classified,
+            };
+          }
+          const hasDecisionBtn = classified.some(
+            (b) => b.kind === "allow_once" || b.kind === "always_allow" || b.kind === "allow" || b.kind === "deny",
+          );
+          if (hasDecisionBtn && rawBtns.length >= 1) {
+            return {
+              container: node,
+              prompt: promptText || "Gemini Task requested external action confirmation.",
+              buttons: classified,
+            };
+          }
+        }
+      }
+    }
+
+    // 2. React/Neon data-testid confirmation primary+secondary button pair
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      const reactPrimary = Array.from(
+        document.querySelectorAll('button[data-testid="confirmation-primary-button-0"]'),
+      ).filter(isButtonEnabledAndVisible);
+      for (const btn of reactPrimary) {
+        const container =
+          (typeof btn.closest === "function" &&
+            btn.closest('[data-test-id="model-response"], model-response, [role="dialog"], mat-card')) ||
+          btn.parentElement ||
+          document.body;
+        const buttons =
+          container && typeof container.querySelectorAll === "function"
+            ? Array.from(
+                container.querySelectorAll(
+                  'button[data-testid="confirmation-primary-button-0"], button[data-testid^="confirmation-secondary-button-"]',
+                ),
+              )
+                .filter(isButtonEnabledAndVisible)
+                .map((b) => classifyApprovalButton(b) || { el: b, label: normalizeControlLabel(b), kind: "other" })
+            : [];
+        if (buttons.length >= 2) {
+          return {
+            container,
+            prompt: extractCardPromptText(container) || "Gemini Task requested confirmation.",
+            buttons,
+          };
+        }
+      }
+    }
+
+    // 3. Fallback: co-located Allow + Deny button pair inside latest response (avoids prose false positives)
+    if (last && typeof last.querySelectorAll === "function") {
+      const byParent = new Map();
+      for (const btn of last.querySelectorAll('button, [role="button"]')) {
+        if (!isButtonEnabledAndVisible(btn)) continue;
+        if (typeof btn.closest === "function" && btn.closest(TASK_APPROVAL_EXCLUDED_CLOSEST)) continue;
+        const info = classifyApprovalButton(btn);
+        if (!info || info.kind === "takeover") continue;
+        const group =
+          (typeof btn.closest === "function" &&
+            btn.closest(".button-group, .button-row, .card-actions, [role='group'], mat-card-actions")) ||
+          btn.parentElement;
+        if (!group) continue;
+        const list = byParent.get(group) || [];
+        list.push(info);
+        byParent.set(group, list);
+      }
+      for (const [group, list] of byParent.entries()) {
+        const hasAllow = list.some(
+          (b) => b.kind === "allow_once" || b.kind === "always_allow" || b.kind === "allow",
+        );
+        const hasDeny = list.some((b) => b.kind === "deny");
+        if (hasAllow && hasDeny) {
+          const cardRoot = group.parentElement || group;
+          return {
+            container: cardRoot,
+            prompt: extractCardPromptText(cardRoot) || "Gemini Task requested permission.",
+            buttons: list,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function readTaskProgressMeta(last) {
+    if (!last || typeof last.querySelector !== "function") {
+      return { goalStatus: null, stepCount: 0, taskActiveBusy: false };
+    }
+    const footer = last.querySelector("remy-goal-status-footer");
+    const footerStatus = footer
+      ? String(footer.innerText || footer.textContent || "").replace(/\s+/g, " ").trim() || null
+      : null;
+    const planPill =
+      typeof document !== "undefined" && typeof document.querySelector === "function"
+        ? queryFirstVisible([
+            "top-bar-actions button.remy-plan-pill",
+            ".remy-plan-pill-container button.remy-plan-pill",
+            "button.remy-plan-pill",
+          ])
+        : null;
+    const planPillStatus = planPill
+      ? String(planPill.innerText || planPill.textContent || "").replace(/\s+/g, " ").trim() || null
+      : null;
+    const goalStatus = footerStatus || planPillStatus || null;
+    const stepCount =
+      typeof last.querySelectorAll === "function"
+        ? last.querySelectorAll("spark-thinking-steps").length
+        : 0;
+    const goalNonWorkingRe =
+      /(?:\b(?:complete|completed|done|finished|ready|succeeded|success|fail|failed|failure|error|errored|stop|stopped|cancel|cancelled|canceled|abort|aborted|interrupted|timed\s*out|timeout|paused|pause|waiting(?:\s+for\b)?|needs?\s+(?:input|approval|confirmation|attention|review)|awaiting(?:\s+(?:approval|input|confirmation))?|action\s+required)\b|已完成|任务完成|任务已完成|全部完成|(?:^|[\s\d步项阶段任务])完成(?:\s*$|[。.])|失败|出错|错误|已停止|已取消|已中止|已暂停|等待输入|等待确认|等待批准|等待审批|需要输入|需要确认|需要批准)/i;
+    const goalFractionRe =
+      /^(?:step\s*|第\s*)?(\d+)(?:\s*\/\s*|\s+of\s+)(\d+)(?:\s*(?:steps?|tasks?|stages?|items?|phases?|个?步骤|步|项|阶段))?$/i;
+    const goalWorkingRe =
+      /(?:\b(?:getting\s+started|working|running|executing|in\s+progress|searching|thinking|analyzing|building|creating|planning|researching|writing|generating|loading|preparing|processing|fetching|reading|checking|verifying|compiling|summarizing|finalizing|finishing|completing|step\s+\d+)\b|正在|准备中|进行中|运行中|执行中|处理中|检索中|调研中|分析中|思考中|生成中|搜索中|研究中|开始执行|开始研究|第\s*\d+\s*步)/i;
+    const isTaskGoalWorking = (raw) => {
+      const txt = String(raw || "").replace(/\s+/g, " ").trim();
+      if (!txt) return false;
+      if (goalNonWorkingRe.test(txt)) return false;
+      const frac = txt.match(goalFractionRe);
+      if (frac) {
+        const cur = Number.parseInt(frac[1], 10);
+        const total = Number.parseInt(frac[2], 10);
+        return total > 0 && cur < total;
+      }
+      return goalWorkingRe.test(txt);
+    };
+    // Authoritative turn-level footer takes precedence over stale top-bar pill when present.
+    const footerIndicatesWorking = Boolean(
+      footerStatus ? isTaskGoalWorking(footerStatus) : isTaskGoalWorking(planPillStatus),
+    );
+    const hasTaskSpinner = hasAnyVisible(
+      [
+        "thinking-overlay",
+        "spark-thinking-steps thinking-dots-animation",
+        "thinking-dots-animation",
+        "spark-thinking-steps mat-progress-bar",
+        "spark-thinking-steps mat-progress-spinner",
+        'spark-thinking-steps [aria-busy="true"]',
+        "remy-goal-status-footer mat-progress-bar",
+        "remy-goal-status-footer mat-progress-spinner",
+        'remy-goal-status-footer [role="progressbar"]',
+        "gem-processing-card.processing",
+        "gem-processing-card.gem-shimmer-active",
+      ],
+      last,
+    );
+    const processingCardActiveTextRe =
+      /(?:(?:^|\s)(?:starting\s+research|researching\s+\d+\s+\w+|(?:researching|searching|reading)\s+(?:\d+\s+)?(?:websites?|sources?|pages?|results?)|(?:generating|creating|writing)\s+(?:your\s+|the\s+)?report)(?:\s*(?:\.\.\.|…))?|(?:^|\s)analyzing(?:\s*(?:\.\.\.|…)|\s+(?:results|sources|data|websites|findings|\d+\s+(?:websites?|sources?|results?)))(?:\s*(?:\.\.\.|…))?(?:$|\s)|开始研究|正在研究|正在检索|正在分析|正在生成报告)/i;
+    const processingCardDoneRe =
+      /(?:\b(?:complete|completed|done|failed|error|stopped|cancelled|canceled)\b|已完成|失败|已停止|已取消)/i;
+    let hasActiveProcessingCardText = false;
+    if (typeof last.querySelectorAll === "function") {
+      for (const card of last.querySelectorAll("gem-processing-card")) {
+        if (!isVisible(card)) continue;
+        const cls = String(card.className || "");
+        const txt = String(card.innerText || card.textContent || "").replace(/\s+/g, " ").trim();
+        if (
+          /\b(?:processing|gem-shimmer-active)\b/.test(cls) ||
+          (processingCardActiveTextRe.test(txt) && !processingCardDoneRe.test(txt))
+        ) {
+          hasActiveProcessingCardText = true;
+          break;
+        }
+      }
+    }
+    return {
+      goalStatus,
+      stepCount,
+      taskActiveBusy: footerIndicatesWorking || hasTaskSpinner || hasActiveProcessingCardText,
+    };
+  }
+
+  function getLastResponseBusy(last, stopVisible, taskMeta = null) {
     if (!last) return false;
-    if (hasAnyVisible(["deep-research-progress", "mat-progress-bar", '[data-test-id="generating-indicator"]'], last)) {
+    if (taskMeta?.taskActiveBusy) return true;
+    if (
+      hasAnyVisible(
+        [
+          "deep-research-progress",
+          "gem-processing-card.processing",
+          "gem-processing-card.gem-shimmer-active",
+          "spark-thinking-steps thinking-dots-animation",
+          "thinking-dots-animation",
+          "mat-progress-bar",
+          "thinking-overlay",
+          '[data-test-id="generating-indicator"]',
+        ],
+        last,
+      )
+    ) {
       return true;
     }
     const textLen = getLastResponseTextLength(last);
@@ -686,12 +1073,22 @@
       ? (titleEl.textContent || "").replace(/\s+/g, " ").trim() || null
       : cleanTitle(document.title);
 
-    const { researchPlanVisible, stopVisible, busyVisible, bannerText: banner } =
-      streamState || readStreamState();
+    const s = streamState || readStreamState();
+    const {
+      researchPlanVisible,
+      taskApprovalVisible,
+      taskApprovalPrompt,
+      stopVisible,
+      busyVisible,
+      bannerText: banner,
+    } = s;
 
     let status;
     let actionRequired;
-    if (researchPlanVisible) {
+    if (taskApprovalVisible) {
+      status = "awaiting_task_approval";
+      actionRequired = `TASK_APPROVAL_REQUIRED: ${taskApprovalPrompt || "Gemini Task requires external action approval."}`;
+    } else if (researchPlanVisible) {
       status = "awaiting_research_plan";
       actionRequired =
         "Gemini Deep Research proposed a research plan. Call gemini_poll with action='confirm_research_plan' to start.";
@@ -707,12 +1104,16 @@
       actionRequired = "Gemini composer was not found on the current page.";
     }
 
+    const detectedMode = getActiveChatMode();
     return {
       status,
       url,
       conversationId,
       title,
       currentModel,
+      ...(detectedMode ? { chatMode: detectedMode } : {}),
+      ...(s.taskGoalStatus ? { taskGoalStatus: s.taskGoalStatus } : {}),
+      ...(s.taskStepCount > 0 ? { taskStepCount: s.taskStepCount } : {}),
       temporaryActive: isTempChatActive(),
       ...(actionRequired ? { actionRequired } : {}),
     };
@@ -722,12 +1123,23 @@
     const responses = readTurnElements(SELECTORS.modelResponse);
     const last = responses[responses.length - 1] || null;
     const stopVisible = hasAnyVisible(SELECTORS.stopButton);
+    const taskMeta = readTaskProgressMeta(last);
+    const approval = findTaskApprovalCard(last);
     return {
       last,
       responseCount: responses.length,
       stopVisible,
-      busyVisible: getLastResponseBusy(last, stopVisible),
+      busyVisible: getLastResponseBusy(last, stopVisible, taskMeta),
       researchPlanVisible: findResearchPlanButton(last) !== null,
+      ...(approval
+        ? {
+            taskApprovalVisible: true,
+            taskApprovalPrompt: approval.prompt,
+            taskApprovalButtons: approval.buttons.map((b) => b.label),
+          }
+        : {}),
+      ...(taskMeta.goalStatus ? { taskGoalStatus: taskMeta.goalStatus } : {}),
+      ...(taskMeta.stepCount > 0 ? { taskStepCount: taskMeta.stepCount } : {}),
       bannerText: findVisibleBannerText(),
     };
   }
@@ -811,7 +1223,8 @@
         domain === "gemini.google.com" ||
         domain === "support.google.com" ||
         domain === "accounts.google.com" ||
-        domain === "myaccount.google.com"
+        domain === "myaccount.google.com" ||
+        /(?:^|\.)(?:googleusercontent\.com|gstatic\.com)$/i.test(domain)
       ) {
         return;
       }
@@ -999,6 +1412,39 @@
         // Cross-origin tainted canvas
       }
 
+      // Strategy 4: Service Worker authenticated fetch using existing manifest host_permissions
+      if (
+        !extracted &&
+        typeof chrome !== "undefined" &&
+        chrome.runtime &&
+        typeof chrome.runtime.sendMessage === "function"
+      ) {
+        try {
+          const swRes = await new Promise((resolve) => {
+            chrome.runtime.sendMessage({ type: "bridge_fetch_artifact", url: src }, (r) => {
+              if (chrome.runtime?.lastError) {
+                resolve({ ok: false, error: chrome.runtime.lastError.message });
+              } else {
+                resolve(r || { ok: false, error: "empty_sw_response" });
+              }
+            });
+          });
+          if (swRes?.ok && swRes.base64) {
+            pushImageWithBudget({
+              url: src,
+              alt,
+              width,
+              height,
+              mimeType: swRes.mimeType || "image/png",
+              base64: swRes.base64,
+            });
+            extracted = true;
+          }
+        } catch {
+          // fall through to cors_restricted
+        }
+      }
+
       if (!extracted) {
         results.push({
           url: src,
@@ -1075,7 +1521,280 @@
     return null;
   }
 
-  async function extractRawTurn(responseIndex, includeThoughts, extractImages) {
+  const MAX_TOTAL_ARTIFACT_BASE64_CHARS = 10 * 1024 * 1024;
+  const ARTIFACT_FILE_EXT_RE =
+    /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|zip|tar|gz|txt|md|tex|json|xml|html?|py|js|mjs|ts|tsx|sh|png|jpe?g|webp|gif|svg|mp3|wav|mp4)(?:\?|#|$)/i;
+  const ARTIFACT_HOST_RE =
+    /(?:^|\.)(?:googleusercontent\.com|usercontent\.google\.com|content-push\.googleapis\.com)$/i;
+  const ARTIFACT_EXCLUDED_CLOSEST =
+    "source-footnote, sources-carousel, .citation-container, grounding-sources, deep-research-sources, bard-sidenav, user-query";
+
+  async function fetchArtifactPayload(url) {
+    if (!url) return { extractionError: "empty_url" };
+    if (url.startsWith("data:")) {
+      const comma = url.indexOf(",");
+      if (comma < 0) return { extractionError: "malformed_data_url" };
+      const meta = url.slice(5, comma);
+      const mimeType = meta.split(";")[0].trim().toLowerCase() || "application/octet-stream";
+      if (/;base64/i.test(meta)) {
+        return { base64: url.slice(comma + 1), mimeType, source: "data_url" };
+      }
+      try {
+        const decoded = decodeURIComponent(url.slice(comma + 1));
+        return { base64: btoa(unescape(encodeURIComponent(decoded))), mimeType, source: "data_url" };
+      } catch {
+        return { extractionError: "data_url_decode_failed" };
+      }
+    }
+
+    // Strategy 1: blob: or same-origin fetch inside page context
+    try {
+      const parsed = new URL(url, window.location.href);
+      if (parsed.protocol === "blob:" || parsed.origin === window.location.origin) {
+        const resp = await fetch(parsed.href, { credentials: "include" });
+        if (resp.ok) {
+          const blob = await resp.blob();
+          if (blob.size > Math.floor(MAX_TOTAL_ARTIFACT_BASE64_CHARS * 0.75)) {
+            return { extractionError: "exceeds_bridge_payload_limit" };
+          }
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.onerror = () => reject(new Error("FileReader failed"));
+            reader.readAsDataURL(blob);
+          });
+          const comma = dataUrl.indexOf(",");
+          return {
+            base64: dataUrl.slice(comma + 1),
+            mimeType: blob.type || "application/octet-stream",
+            bytes: blob.size,
+            source: parsed.protocol === "blob:" ? "blob" : "link",
+          };
+        }
+      }
+    } catch {
+      // fall through to service worker fetch
+    }
+
+    // Strategy 2: Service Worker authenticated fetch using manifest host_permissions
+    if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+      try {
+        const swRes = await new Promise((resolve) => {
+          chrome.runtime.sendMessage({ type: "bridge_fetch_artifact", url }, (r) => {
+            if (chrome.runtime?.lastError) {
+              resolve({ ok: false, error: chrome.runtime.lastError.message });
+            } else {
+              resolve(r || { ok: false, error: "empty_sw_response" });
+            }
+          });
+        });
+        if (swRes?.ok && swRes.base64) {
+          return {
+            base64: swRes.base64,
+            mimeType: swRes.mimeType || "application/octet-stream",
+            bytes: swRes.bytes,
+            filename: swRes.filename || undefined,
+            source: "card",
+          };
+        }
+        return { extractionError: swRes?.error || "sw_fetch_failed" };
+      } catch (err) {
+        return { extractionError: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    return { extractionError: "artifact_fetch_unavailable" };
+  }
+
+  function guessArtifactName(url, hintName, fallbackIdx) {
+    const cleanHint = String(hintName || "").replace(/\s+/g, " ").trim();
+    if (cleanHint && cleanHint.length <= 120 && !/^download$/i.test(cleanHint) && !/^下载$/.test(cleanHint)) {
+      return cleanHint;
+    }
+    try {
+      const parsed = new URL(url, window.location.href);
+      const seg = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() || "");
+      if (seg && seg.length <= 120 && seg.includes(".")) return seg;
+      const fnParam = parsed.searchParams.get("filename") || parsed.searchParams.get("name");
+      if (fnParam) return fnParam;
+    } catch {
+      // ignore
+    }
+    return `gemini-artifact-${fallbackIdx}`;
+  }
+
+  async function extractArtifactsFromResponse(root, extraRoot, canvas, extractedImages) {
+    const candidates = [];
+    const seenUrls = new Set();
+    const roots = extraRoot ? [root, extraRoot] : [root];
+
+    const addCandidate = (url, nameHint, source) => {
+      if (!url || seenUrls.has(url)) return;
+      if (/^javascript:|^mailto:|^#/i.test(url)) return;
+      seenUrls.add(url);
+      candidates.push({ url, nameHint, source });
+    };
+
+    for (const r of roots) {
+      if (!r || typeof r.querySelectorAll !== "function") continue;
+
+      // 1) Explicit download links & artifact/file cards inside response
+      for (const a of r.querySelectorAll("a[href]")) {
+        if (typeof a.closest === "function" && a.closest(ARTIFACT_EXCLUDED_CLOSEST)) continue;
+        const rawHref = a.getAttribute("href") || a.href || "";
+        if (!rawHref) continue;
+        let resolvedHref = rawHref;
+        try {
+          resolvedHref = new URL(rawHref, window.location.href).href;
+        } catch {
+          continue;
+        }
+        const dlAttr = a.getAttribute("download");
+        const inArtifactCard = Boolean(
+          typeof a.closest === "function" &&
+            a.closest(
+              '[data-test-id*="artifact" i], [data-test-id*="file" i], [data-test-id*="download" i], artifact-card, file-attachment, remy-artifact-card, spark-file-card, download-card, .file-card, .artifact-card',
+            ),
+        );
+        let parsedUrl = null;
+        try {
+          parsedUrl = new URL(resolvedHref);
+        } catch {
+          parsedUrl = null;
+        }
+        const isGoogleArtifactHost = Boolean(
+          parsedUrl &&
+            (parsedUrl.protocol === "blob:" ||
+              parsedUrl.protocol === "data:" ||
+              ARTIFACT_HOST_RE.test(parsedUrl.hostname) ||
+              (parsedUrl.hostname === "gemini.google.com" && /download|artifact|file|export/i.test(parsedUrl.pathname))),
+        );
+        const isSameOriginFile = Boolean(
+          parsedUrl &&
+            parsedUrl.hostname === "gemini.google.com" &&
+            ARTIFACT_FILE_EXT_RE.test(resolvedHref),
+        );
+        const looksLikeFile =
+          dlAttr !== null ||
+          inArtifactCard ||
+          isGoogleArtifactHost ||
+          isSameOriginFile;
+        if (!looksLikeFile) continue;
+
+        const hint =
+          (dlAttr && dlAttr.trim()) ||
+          a.getAttribute("aria-label") ||
+          a.getAttribute("title") ||
+          (a.textContent || "").trim();
+        addCandidate(resolvedHref, hint, inArtifactCard ? "card" : "link");
+      }
+
+      // 2) Buttons or cards exposing explicit download URL data attributes
+      for (const el of r.querySelectorAll("[data-download-url], [data-file-url], [data-artifact-url]")) {
+        if (typeof el.closest === "function" && el.closest(ARTIFACT_EXCLUDED_CLOSEST)) continue;
+        const u =
+          el.getAttribute("data-download-url") ||
+          el.getAttribute("data-file-url") ||
+          el.getAttribute("data-artifact-url") ||
+          "";
+        const hint =
+          el.getAttribute("data-filename") ||
+          el.getAttribute("aria-label") ||
+          (el.textContent || "").trim();
+        if (u) {
+          try {
+            addCandidate(new URL(u, window.location.href).href, hint, "card");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    const artifacts = [];
+    let totalBase64Chars = 0;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      const fetched = await fetchArtifactPayload(c.url);
+      const name = guessArtifactName(c.url, fetched.filename || c.nameHint, artifacts.length + 1);
+      if (!fetched.base64) {
+        artifacts.push({
+          name,
+          url: c.url,
+          source: c.source,
+          extractionError: fetched.extractionError || "fetch_failed",
+        });
+        continue;
+      }
+      if (totalBase64Chars + fetched.base64.length > MAX_TOTAL_ARTIFACT_BASE64_CHARS) {
+        artifacts.push({
+          name,
+          url: c.url,
+          source: c.source,
+          extractionError: "exceeds_bridge_payload_limit",
+        });
+        continue;
+      }
+      totalBase64Chars += fetched.base64.length;
+      artifacts.push({
+        name,
+        url: c.url,
+        mimeType: fetched.mimeType || "application/octet-stream",
+        base64: fetched.base64,
+        ...(typeof fetched.bytes === "number" ? { bytes: fetched.bytes } : {}),
+        source: fetched.source || c.source,
+      });
+    }
+
+    // 3) Include captured generated images when artifacts extraction is requested
+    if (Array.isArray(extractedImages)) {
+      for (let i = 0; i < extractedImages.length; i++) {
+        const img = extractedImages[i];
+        if (!img?.base64 || seenUrls.has(img.url)) continue;
+        if (totalBase64Chars + img.base64.length > MAX_TOTAL_ARTIFACT_BASE64_CHARS) continue;
+        totalBase64Chars += img.base64.length;
+        const ext = img.mimeType === "image/jpeg" ? "jpg" : img.mimeType === "image/webp" ? "webp" : "png";
+        artifacts.push({
+          name: `generated-image-${i + 1}.${ext}`,
+          url: img.url,
+          mimeType: img.mimeType || "image/png",
+          base64: img.base64,
+          source: "image",
+        });
+      }
+    }
+
+    // 4) Include Canvas artifact as a downloadable file when present and no other file matched its title
+    if (canvas && canvas.content && canvas.content.trim()) {
+      const langExtMap = {
+        python: ".py", py: ".py", typescript: ".ts", ts: ".ts", javascript: ".js", js: ".js",
+        html: ".html", css: ".css", json: ".json", sql: ".sql", bash: ".sh", sh: ".sh",
+        markdown: ".md", md: ".md", latex: ".tex", tex: ".tex", csv: ".csv", yaml: ".yaml",
+      };
+      const ext = (canvas.language && langExtMap[canvas.language.toLowerCase()]) || ".md";
+      const baseTitle = (canvas.title || "canvas").replace(/[^a-zA-Z0-9._\u4e00-\u9fa5 -]/g, "_").trim() || "canvas";
+      const fileName = baseTitle.includes(".") ? baseTitle : `${baseTitle}${ext}`;
+      const bytes = new TextEncoder().encode(canvas.content);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const b64 = btoa(bin);
+      if (totalBase64Chars + b64.length <= MAX_TOTAL_ARTIFACT_BASE64_CHARS) {
+        totalBase64Chars += b64.length;
+        artifacts.push({
+          name: fileName,
+          mimeType: ext === ".md" ? "text/markdown" : "text/plain",
+          base64: b64,
+          bytes: bytes.length,
+          source: "canvas",
+        });
+      }
+    }
+
+    return artifacts;
+  }
+
+  async function extractRawTurn(responseIndex, includeThoughts, extractImages, extractArtifacts = false) {
     const nodes = readTurnElements(SELECTORS.modelResponse);
     const root = nodes[responseIndex];
     if (!root) {
@@ -1207,9 +1926,18 @@
     }
 
     const sources = extractSources(root, drPanel);
-    const images = extractImages ? await extractImagesFromResponse(root) : [];
+    const images = extractImages || extractArtifacts ? await extractImagesFromResponse(root) : [];
     const canvas =
       responseIndex === nodes.length - 1 && !hasDrEntry ? extractCanvasFromDocument() : undefined;
+    const artifactExtraRoot = drPanel || (extractArtifacts ? findImmersiveReportPanel() : null);
+    const artifacts = extractArtifacts
+      ? await extractArtifactsFromResponse(
+          root,
+          artifactExtraRoot,
+          canvas,
+          extractImages ? [] : images,
+        )
+      : [];
 
     const clone = root.cloneNode(true);
     if (expandedThoughtBtns.length > 0) {
@@ -1334,7 +2062,11 @@
       codeBlocks,
       sources,
       ...(canvas ? { canvas } : {}),
-      images,
+      images: extractImages ? images : [],
+      ...(artifacts.length > 0 ? { artifacts } : {}),
+      ...(extractArtifacts && extractConversationIdFromUrl(window.location.href)
+        ? { __conversationId: extractConversationIdFromUrl(window.location.href) }
+        : {}),
     };
   }
 
@@ -1432,8 +2164,18 @@
     return { open: false, toggled: false };
   }
 
+  function isOnAppPage() {
+    try {
+      const pathname = new URL(window.location.href).pathname || "";
+      return /^(?:\/u\/\d+)?\/app(?:\/|$)/i.test(pathname);
+    } catch {
+      return true;
+    }
+  }
+
   async function startNewChat({ temporary, appUrl, permitNavigation, afterNavigation }) {
     const hasFreshComposer = () =>
+      isOnAppPage() &&
       !extractConversationIdFromUrl(window.location.href) &&
       !document.querySelector([...SELECTORS.userQuery, ...SELECTORS.modelResponse].join(", ")) &&
       hasAnyVisible(SELECTORS.composer);
@@ -1667,9 +2409,361 @@
     );
   }
 
+  const CHAT_MODE_EXCLUDED_CLOSEST =
+    'bard-sidenav, side-navigation-content, nav, [role="navigation"], user-query, model-response, message-content, .follow-up-button, .remy-plan-pill';
+  const CHAT_MODE_BADGE_SUFFIX_RE =
+    /(?:\s*(?:\(|（)?(?:new|beta|preview|alpha|新|实验|测试|模式|mode)(?:\)|）)?)+$/iu;
+  const CHAT_MODE_CHAT_LABELS = new Set(["chat", "chats", "对话", "聊天"]);
+  const CHAT_MODE_TASK_LABELS = new Set(["task", "tasks", "work", "任务", "工作"]);
+  const MODE_ACTIVE_CLASS_RE = /(?:^|[-_])(selected|checked|active|pressed|current)(?:$|[-_])/i;
+
+  function classifyChatModeControl(el) {
+    const label = normalizeControlLabel(el);
+    if (!label || label.length > 28) return null;
+    const lowered = label.toLowerCase();
+    if (/\b(?:new chat|temporary chat)\b|新对话|临时对话/i.test(lowered)) return null;
+    const stripped = lowered.replace(CHAT_MODE_BADGE_SUFFIX_RE, "").trim();
+    if (!stripped) return null;
+    if (CHAT_MODE_TASK_LABELS.has(stripped)) return { mode: "task", label };
+    if (CHAT_MODE_CHAT_LABELS.has(stripped)) return { mode: "chat", label };
+    return null;
+  }
+
+  function findChatModeControls() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
+      return { chat: null, task: null, observed: [] };
+    }
+    const composer = queryFirstVisible(SELECTORS.composer);
+    const composerRect =
+      composer && typeof composer.getBoundingClientRect === "function"
+        ? composer.getBoundingClientRect()
+        : null;
+    const seen = new Set();
+    const chatList = [];
+    const taskList = [];
+    const observed = [];
+
+    const scan = (selector, priority) => {
+      let nodes = [];
+      try {
+        nodes = Array.from(document.querySelectorAll(selector));
+      } catch {
+        nodes = [];
+      }
+      for (const el of nodes) {
+        if (seen.has(el) || !isVisible(el)) continue;
+        seen.add(el);
+        if (typeof el.closest === "function" && el.closest(CHAT_MODE_EXCLUDED_CLOSEST)) continue;
+        if (el.disabled || el.getAttribute?.("aria-disabled") === "true") continue;
+        const classified = classifyChatModeControl(el);
+        if (!classified) continue;
+        const rect =
+          typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : { top: 0, width: 40, height: 30 };
+        const nearComposer =
+          !composerRect ||
+          (rect.top >= composerRect.top - 60 && rect.top <= composerRect.bottom + 260);
+        const segmented =
+          priority === 0 ||
+          Boolean(
+            typeof el.closest === "function" &&
+              el.closest("chat-spark-toggle, gem-segmented-button-row, gem-segmented-button, mat-button-toggle-group"),
+          );
+        const entry = {
+          el,
+          label: classified.label,
+          score: (segmented ? 10 : 0) + (nearComposer ? 5 : 0) - priority,
+        };
+        if (observed.length < 10) observed.push(`${classified.mode}:${classified.label}`);
+        if (classified.mode === "chat") chatList.push(entry);
+        else taskList.push(entry);
+      }
+    };
+
+    scan(SELECTORS.chatModeControls.join(", "), 0);
+    scan('button, [role="tab"], [role="radio"], [role="button"], mat-button-toggle button', 1);
+
+    chatList.sort((a, b) => b.score - a.score);
+    taskList.sort((a, b) => b.score - a.score);
+    return {
+      chat: chatList[0] || null,
+      task: taskList[0] || null,
+      observed,
+    };
+  }
+
+  function hasActiveClassToken(node) {
+    if (!node) return false;
+    const cls = typeof node.className === "string" ? node.className : "";
+    if (!cls) return false;
+    return cls.split(/\s+/).some((tok) => tok && MODE_ACTIVE_CLASS_RE.test(tok));
+  }
+
+  function isModeButtonActive(targetBtn, siblingBtn) {
+    if (!targetBtn) return false;
+    const wrapper =
+      typeof targetBtn.closest === "function"
+        ? targetBtn.closest("gem-segmented-button, mat-button-toggle, [role='tab'], [role='radio']")
+        : null;
+    const sibWrapper =
+      siblingBtn && typeof siblingBtn.closest === "function"
+        ? siblingBtn.closest("gem-segmented-button, mat-button-toggle, [role='tab'], [role='radio']")
+        : null;
+
+    for (const attr of ["aria-pressed", "aria-selected", "aria-checked", "data-selected", "data-active"]) {
+      const val = targetBtn.getAttribute?.(attr) ?? wrapper?.getAttribute?.(attr);
+      const sibVal = siblingBtn?.getAttribute?.(attr) ?? sibWrapper?.getAttribute?.(attr);
+      if (val === "true") return true;
+      if (val === "false" && sibVal === "true") return false;
+    }
+
+    if (hasActiveClassToken(targetBtn) || hasActiveClassToken(wrapper) || hasActiveClassToken(targetBtn.parentElement)) {
+      return true;
+    }
+    if (
+      siblingBtn &&
+      (hasActiveClassToken(siblingBtn) || hasActiveClassToken(sibWrapper) || hasActiveClassToken(siblingBtn.parentElement))
+    ) {
+      return false;
+    }
+
+    if (siblingBtn && typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const targetBg = String(window.getComputedStyle(targetBtn).backgroundColor || "").replace(/\s+/g, "").toLowerCase();
+      const sibBg = String(window.getComputedStyle(siblingBtn).backgroundColor || "").replace(/\s+/g, "").toLowerCase();
+      const isTrans = (bg) => !bg || bg === "transparent" || bg === "rgba(0,0,0,0)" || bg === "rgba(0,0,0,0.0)";
+      if (!isTrans(targetBg) && isTrans(sibBg)) return true;
+      if (isTrans(targetBg) && !isTrans(sibBg)) return false;
+    }
+    return false;
+  }
+
+  function getActiveChatMode() {
+    const { chat, task } = findChatModeControls();
+    if (!chat && !task) return null;
+    if (task && isModeButtonActive(task.el, chat?.el || null)) return "task";
+    if (chat && isModeButtonActive(chat.el, task?.el || null)) return "chat";
+    const composer = queryFirstVisible(SELECTORS.composer);
+    const ph = String(composer?.getAttribute?.("data-placeholder") || composer?.getAttribute?.("aria-label") || "");
+    if (/describe a task|描述.*任务/i.test(ph)) return "task";
+    return null;
+  }
+
+  function dispatchPointerClick(el) {
+    if (!el) return;
+    try {
+      if (typeof PointerEvent === "function" && typeof MouseEvent === "function") {
+        const box = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : { left: 0, top: 0, width: 10, height: 10 };
+        const init = {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: window,
+          clientX: box.left + box.width / 2,
+          clientY: box.top + box.height / 2,
+          button: 0,
+        };
+        el.dispatchEvent(new PointerEvent("pointerdown", { ...init, pointerType: "mouse", isPrimary: true, buttons: 1 }));
+        el.dispatchEvent(new MouseEvent("mousedown", { ...init, buttons: 1 }));
+        el.dispatchEvent(new PointerEvent("pointerup", { ...init, pointerType: "mouse", isPrimary: true, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent("mouseup", { ...init, buttons: 0 }));
+      }
+    } catch {
+      // fall through to native click
+    }
+    if (typeof el.click === "function") el.click();
+  }
+
+  async function setChatMode(requestedMode) {
+    const targetMode = String(requestedMode || "").trim().toLowerCase();
+    if (targetMode !== "chat" && targetMode !== "task") {
+      throw new Error(`Unsupported chat mode "${requestedMode}". Expected "chat" or "task".`);
+    }
+    if (!isOnAppPage()) {
+      throw new Error(
+        `TASK_MODE_UNAVAILABLE: Current Gemini page ("${window.location.href}") is not an /app page. Refusing to silently fall back to Chat mode.`,
+      );
+    }
+
+    const found = await waitForUi(() => {
+      const controls = findChatModeControls();
+      const target = targetMode === "task" ? controls.task : controls.chat;
+      return target ? controls : null;
+    }, 5000);
+
+    const targetEntry = found ? (targetMode === "task" ? found.task : found.chat) : null;
+    const siblingEntry = found ? (targetMode === "task" ? found.chat : found.task) : null;
+
+    if (!targetEntry) {
+      const currentControls = findChatModeControls();
+      throw new Error(
+        `TASK_MODE_UNAVAILABLE: Could not find "${targetMode}" toggle pill on /app (url=${window.location.href}, observed=${JSON.stringify(currentControls.observed)}). Refusing to silently fall back to Chat mode.`,
+      );
+    }
+
+    const confirmActive = () => {
+      const live = findChatModeControls();
+      const curTarget = targetMode === "task" ? live.task : live.chat;
+      const curSibling = targetMode === "task" ? live.chat : live.task;
+      if (!curTarget) return false;
+      const targetActive = isModeButtonActive(curTarget.el, curSibling?.el || null);
+      const siblingActive = curSibling ? isModeButtonActive(curSibling.el, curTarget.el) : false;
+      return targetActive && !siblingActive;
+    };
+
+    if (confirmActive()) {
+      return {
+        mode: targetMode,
+        verified: true,
+        alreadyActive: true,
+        matchedLabel: targetEntry.label,
+      };
+    }
+
+    dispatchPointerClick(targetEntry.el);
+    nudgeHiddenTimeline();
+    let verified = Boolean(await waitForUi(confirmActive, 2500));
+    if (!verified) {
+      const retryControls = findChatModeControls();
+      const retryTarget = targetMode === "task" ? retryControls.task : retryControls.chat;
+      if (retryTarget && typeof retryTarget.el.click === "function") {
+        retryTarget.el.click();
+        nudgeHiddenTimeline();
+        verified = Boolean(await waitForUi(confirmActive, 2000));
+      }
+    }
+
+    if (!verified) {
+      const activeMode = getActiveChatMode();
+      throw new Error(
+        `TASK_MODE_SWITCH_FAILED: Clicked "${targetEntry.label}" but "${targetMode}" mode was not confirmed active (activeMode=${activeMode || "unknown"}). Refusing to silently fall back to Chat mode.`,
+      );
+    }
+
+    await unthrottledSleep(350);
+    return {
+      mode: targetMode,
+      verified: true,
+      matchedLabel: targetEntry.label,
+    };
+  }
+
+  async function handleTaskApproval(decision) {
+    const action = decision === "deny" ? "deny" : "allow_once";
+    const last = readTurnElements(SELECTORS.modelResponse).at(-1) || null;
+    const card = findTaskApprovalCard(last);
+    if (!card || !Array.isArray(card.buttons) || card.buttons.length === 0) {
+      return { acted: false };
+    }
+    let chosen = null;
+    if (action === "deny") {
+      chosen = card.buttons.find((b) => b.kind === "deny") || null;
+    } else {
+      // Strictly prefer "Allow once" -> plain "Allow/Approve"; NEVER auto-click "Always allow".
+      chosen =
+        card.buttons.find((b) => b.kind === "allow_once") ||
+        card.buttons.find((b) => b.kind === "allow") ||
+        null;
+    }
+    if (!chosen || !isButtonEnabledAndVisible(chosen.el)) {
+      return { acted: false };
+    }
+    lastDomMutationPerfMs = performance.now();
+    dispatchPointerClick(chosen.el);
+    nudgeHiddenTimeline();
+    await waitForUi(
+      () => !isButtonEnabledAndVisible(chosen.el) || findTaskApprovalCard() === null,
+      2000,
+    );
+    return { acted: true, buttonLabel: chosen.label };
+  }
+
+  async function wakeLazyModelPickerIfEmpty() {
+    const composer = queryFirstVisible(SELECTORS.composer);
+    if (!composer) return false;
+    const isTextInput = composer.tagName === "TEXTAREA" || composer.tagName === "INPUT";
+    const existing = normalizeText(
+      isTextInput ? composer.value : composer.innerText || composer.textContent,
+    );
+    if (existing.length > 0) return false;
+
+    const docRoot = document.documentElement;
+    if (docRoot && typeof docRoot.setAttribute === "function" && typeof CustomEvent !== "undefined") {
+      docRoot.setAttribute("data-gemini-mcp-prompt", " ");
+      dispatchCrossWorldEvent("__gemini_mcp_inject_prompt");
+      await nextUnthrottledTick();
+      nudgeHiddenTimeline();
+      if (docRoot.getAttribute("data-gemini-mcp-prompt-ok")) {
+        docRoot.removeAttribute("data-gemini-mcp-prompt-ok");
+        return true;
+      }
+      docRoot.removeAttribute("data-gemini-mcp-prompt");
+    }
+    if (isTextInput) {
+      composer.focus?.();
+      composer.value = " ";
+      composer.dispatchEvent?.(new Event("input", { bubbles: true }));
+      return true;
+    }
+    try {
+      placeSelectionInEditor(composer, false);
+      if (typeof document.execCommand === "function" && document.execCommand("insertText", false, " ")) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    if (typeof DataTransfer !== "undefined" && typeof ClipboardEvent !== "undefined") {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", " ");
+      composer.dispatchEvent?.(
+        new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }),
+      );
+      return true;
+    }
+    return false;
+  }
+
+  async function clearLazyModelPickerWakeSpace() {
+    const composer = queryFirstVisible(SELECTORS.composer);
+    if (!composer) return;
+    const isTextInput = composer.tagName === "TEXTAREA" || composer.tagName === "INPUT";
+    const text = normalizeText(
+      isTextInput ? composer.value : composer.innerText || composer.textContent,
+    );
+    if (text.length > 0) return;
+    dispatchCrossWorldEvent("__gemini_mcp_clear_composer");
+    await nextUnthrottledTick();
+    if (isTextInput) {
+      composer.value = "";
+      composer.dispatchEvent?.(new Event("input", { bubbles: true }));
+      return;
+    }
+    try {
+      placeSelectionInEditor(composer, true);
+      if (typeof document.execCommand === "function") {
+        document.execCommand("delete", false);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   async function openModelOverlay() {
-    let trigger = await waitForUi(findModelSwitcherTrigger, 22000);
+    const hasEmptyComposer = Boolean(queryFirstVisible(SELECTORS.composer));
+    let wokeComposerForPicker = false;
+    let trigger = await waitForUi(findModelSwitcherTrigger, hasEmptyComposer ? 1500 : 22000);
+    if (!trigger && hasEmptyComposer) {
+      // Gemini Web boq_gemini-web-uiserver_20261215 lazily mounts <bard-mode-switcher>
+      // on zero-state /app only after composer receives input. Wake it cleanly with a space.
+      wokeComposerForPicker = await wakeLazyModelPickerIfEmpty();
+      if (wokeComposerForPicker) {
+        trigger = await waitForUi(findModelSwitcherTrigger, 4500);
+      }
+    }
     if (!trigger) {
+      trigger = await waitForUi(findModelSwitcherTrigger, hasEmptyComposer ? 4000 : 0);
+    }
+    if (!trigger) {
+      if (wokeComposerForPicker) await clearLazyModelPickerWakeSpace();
       throw new Error("Model switcher button was not found on the current Gemini page.");
     }
     const hasModelOptions = (menu) => Boolean(menu && readIndexedModelOptions(menu).length > 0);
@@ -1692,7 +2786,7 @@
       (trigger.getAttribute("aria-expanded") === "true" || trigger.classList.contains("pressed")
         ? readMenu()
         : null);
-    if (openMenu) return { trigger, overlay: openMenu };
+    if (openMenu) return { trigger, overlay: openMenu, wokeComposerForPicker };
     trigger.click();
     nudgeHiddenTimeline();
     let overlay = await waitForUi(readMenu, 2000);
@@ -1702,7 +2796,8 @@
       nudgeHiddenTimeline();
       overlay = await waitForUi(readMenu, 2500);
     }
-    if (overlay) return { trigger, overlay };
+    if (overlay) return { trigger, overlay, wokeComposerForPicker };
+    if (wokeComposerForPicker) await clearLazyModelPickerWakeSpace();
     throw new Error("Model switcher menu overlay did not open.");
   }
 
@@ -1718,31 +2813,42 @@
     document.body?.dispatchEvent?.(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   }
 
-  async function closeModelOverlay(trigger, overlay) {
+  async function closeModelOverlay(trigger, overlay, wokeComposerForPicker = false) {
     const isMenuStillOpen = () =>
       Boolean(
         (overlay && (isVisible(overlay) || readIndexedModelOptions(overlay).length > 0)) ||
           (typeof document.querySelector === "function" &&
             document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")),
       );
-    if (!isMenuStillOpen()) return;
-    closeOverlayEscape();
-    nudgeHiddenTimeline();
-    if (await waitForUi(() => !isMenuStillOpen(), 600)) return;
-    if (trigger && (trigger.getAttribute("aria-expanded") === "true" || trigger.classList.contains("pressed") || isMenuStillOpen())) {
-      trigger.click();
-      nudgeHiddenTimeline();
-      await waitForUi(() => !isMenuStillOpen(), 800);
-    }
-    if (isMenuStillOpen()) {
+    try {
+      if (!isMenuStillOpen()) return;
       closeOverlayEscape();
       nudgeHiddenTimeline();
-      await waitForUi(() => !isMenuStillOpen(), 500);
+      if (await waitForUi(() => !isMenuStillOpen(), 600)) return;
+      if (
+        trigger &&
+        (trigger.getAttribute("aria-expanded") === "true" ||
+          trigger.classList.contains("pressed") ||
+          isMenuStillOpen())
+      ) {
+        trigger.click();
+        nudgeHiddenTimeline();
+        await waitForUi(() => !isMenuStillOpen(), 800);
+      }
+      if (isMenuStillOpen()) {
+        closeOverlayEscape();
+        nudgeHiddenTimeline();
+        await waitForUi(() => !isMenuStillOpen(), 500);
+      }
+    } finally {
+      if (wokeComposerForPicker) {
+        await clearLazyModelPickerWakeSpace();
+      }
     }
   }
 
   async function listModels() {
-    const { trigger, overlay } = await openModelOverlay();
+    const { trigger, overlay, wokeComposerForPicker } = await openModelOverlay();
     try {
       const triggerLabel = (trigger.textContent || "").replace(/\s+/g, " ").trim();
       const indexed = readIndexedModelOptions(overlay);
@@ -1755,28 +2861,32 @@
       const selectedFromMenu = models.find((m) => m.selected)?.label || null;
       return { currentModel: selectedFromMenu || triggerLabel || null, models };
     } finally {
-      await closeModelOverlay(trigger, overlay);
+      await closeModelOverlay(trigger, overlay, wokeComposerForPicker);
     }
   }
 
   const MODEL_ALIASES = {
-    "gemini-4-carbon": ["carbon", "code & complex work"],
-    "4-carbon": ["carbon", "code & complex work"],
-    "4 carbon": ["carbon", "code & complex work"],
-    "gemini-4-argon": ["carbon", "argon", "code & complex work"],
-    "4-argon": ["carbon", "argon", "code & complex work"],
-    "4 argon": ["carbon", "argon", "code & complex work"],
-    argon: ["carbon", "argon", "code & complex work"],
-    "gemini-4-neon": ["neon", "deeper analysis"],
-    "4-neon": ["neon", "deeper analysis"],
-    "4 neon": ["neon", "deeper analysis"],
+    carbon: ["carbon", "4 carbon", "code & complex work", "代码和复杂工作"],
+    "gemini-4-carbon": ["carbon", "4 carbon", "code & complex work", "代码和复杂工作"],
+    "4-carbon": ["carbon", "4 carbon", "code & complex work", "代码和复杂工作"],
+    "4 carbon": ["carbon", "4 carbon", "code & complex work", "代码和复杂工作"],
+    "gemini-4-argon": ["carbon", "argon", "code & complex work", "代码和复杂工作"],
+    "4-argon": ["carbon", "argon", "code & complex work", "代码和复杂工作"],
+    "4 argon": ["carbon", "argon", "code & complex work", "代码和复杂工作"],
+    argon: ["carbon", "argon", "code & complex work", "代码和复杂工作"],
+    neon: ["neon", "4 neon", "deeper analysis", "更深入的分析"],
+    "gemini-4-neon": ["neon", "4 neon", "deeper analysis", "更深入的分析"],
+    "4-neon": ["neon", "4 neon", "deeper analysis", "更深入的分析"],
+    "4 neon": ["neon", "4 neon", "deeper analysis", "更深入的分析"],
     "gemini-3.1-pro": ["neon", "deeper analysis", "pro"],
     "3.1-pro": ["neon", "deeper analysis", "pro"],
-    "gemini-4-hydrogen": ["hydrogen", "everyday help"],
-    "4-hydrogen": ["hydrogen", "everyday help"],
-    "4 hydrogen": ["hydrogen", "everyday help"],
+    hydrogen: ["hydrogen", "4 hydrogen", "everyday help", "日常帮助"],
+    "gemini-4-hydrogen": ["hydrogen", "4 hydrogen", "everyday help", "日常帮助"],
+    "4-hydrogen": ["hydrogen", "4 hydrogen", "everyday help", "日常帮助"],
+    "4 hydrogen": ["hydrogen", "4 hydrogen", "everyday help", "日常帮助"],
     "gemini-3.6-flash": ["hydrogen", "everyday help", "fast"],
-    "gemini-auto": ["auto"],
+    auto: ["auto", "自动", "adapts to your needs"],
+    "gemini-auto": ["auto", "自动", "adapts to your needs"],
   };
 
   function resolveModelQueryCandidates(requestedModel) {
@@ -1791,7 +2901,7 @@
     const query = (requestedModel || "").trim().toLowerCase();
     if (!query) throw new Error("Model name must be non-empty.");
     const queryCandidates = resolveModelQueryCandidates(requestedModel);
-    const { trigger, overlay } = await openModelOverlay();
+    const { trigger, overlay, wokeComposerForPicker } = await openModelOverlay();
     const previousModel = (trigger.textContent || "").replace(/\s+/g, " ").trim() || null;
     const options = readIndexedModelOptions(overlay);
 
@@ -1813,13 +2923,13 @@
           });
 
     if (matches.length === 0) {
-      await closeModelOverlay(trigger, overlay);
+      await closeModelOverlay(trigger, overlay, wokeComposerForPicker);
       throw new Error(
         `Model "${requestedModel}" not found. Available models: ${options.map((o) => o.label).join(", ") || "(none)"}`,
       );
     }
     if (matches.length > 1) {
-      await closeModelOverlay(trigger, overlay);
+      await closeModelOverlay(trigger, overlay, wokeComposerForPicker);
       throw new Error(
         `Model "${requestedModel}" matched multiple options (${matches.map((m) => m.label).join(", ")}).`,
       );
@@ -1827,14 +2937,14 @@
 
     const match = matches[0];
     if (match.disabled) {
-      await closeModelOverlay(trigger, overlay);
+      await closeModelOverlay(trigger, overlay, wokeComposerForPicker);
       throw new Error(`Model "${match.label}" is currently disabled/unavailable in Gemini App.`);
     }
     if (match.selected) {
       match.el.click();
       nudgeHiddenTimeline();
       await waitForUi(() => !isVisible(overlay) && readIndexedModelOptions(overlay).length === 0, 500);
-      await closeModelOverlay(trigger, overlay);
+      await closeModelOverlay(trigger, overlay, wokeComposerForPicker);
       return { previousModel, selectedModel: match.label };
     }
 
@@ -1842,21 +2952,24 @@
     nudgeHiddenTimeline();
 
     const expectedLower = match.label.toLowerCase();
+    const expectedDescLower = (match.description || "").toLowerCase();
+    const expectedTargets = Array.from(
+      new Set([expectedLower, ...(expectedDescLower ? [expectedDescLower] : []), ...queryCandidates].filter((t) => t.length >= 2)),
+    );
     const triggerMatchesSelection = () => {
-      const rawText = (trigger.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const liveTrigger = findModelSwitcherTrigger() || trigger;
+      const rawText = (liveTrigger.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
       const strippedText = rawText.replace(/^gemini\s*/, "").trim();
-      const ariaLabel = (trigger.getAttribute("aria-label") || "").toLowerCase();
+      const ariaLabel = (liveTrigger.getAttribute("aria-label") || "").toLowerCase();
       const ariaCurrent = ariaLabel.includes("currently ")
         ? ariaLabel.split("currently ").pop()?.trim() || ""
         : "";
       for (const candidate of [rawText, strippedText, ariaCurrent]) {
-        if (
-          candidate.length >= 2 &&
-          (candidate === expectedLower ||
-            candidate.includes(expectedLower) ||
-            expectedLower.includes(candidate))
-        ) {
-          return true;
+        if (candidate.length < 2) continue;
+        for (const target of expectedTargets) {
+          if (candidate === target || candidate.includes(target) || target.includes(candidate)) {
+            return true;
+          }
         }
       }
       return false;
@@ -1864,21 +2977,22 @@
 
     let confirmed = Boolean(await waitForUi(triggerMatchesSelection, 2500));
     if (!confirmed) {
-      const { trigger: verifyTrigger, overlay: verifyOverlay } = await openModelOverlay();
+      const { trigger: verifyTrigger, overlay: verifyOverlay, wokeComposerForPicker: verifyWoke } = await openModelOverlay();
       try {
         confirmed = readIndexedModelOptions(verifyOverlay).some(
           (opt) => opt.label.toLowerCase() === expectedLower && opt.selected,
         );
       } finally {
-        await closeModelOverlay(verifyTrigger, verifyOverlay);
+        await closeModelOverlay(verifyTrigger, verifyOverlay, verifyWoke);
       }
     }
     if (!confirmed) {
+      if (wokeComposerForPicker) await clearLazyModelPickerWakeSpace();
       throw new Error(`Clicked model "${match.label}", but Gemini App did not confirm the selection.`);
     }
     // Wait briefly for Angular CDK to auto-close the menu after item click so we never click trigger twice and re-open it!
     await waitForUi(() => !isVisible(overlay) && readIndexedModelOptions(overlay).length === 0, 500);
-    await closeModelOverlay(trigger, overlay);
+    await closeModelOverlay(trigger, overlay, wokeComposerForPicker);
     return { previousModel, selectedModel: match.label };
   }
 
@@ -2005,16 +3119,380 @@
     };
 
     const imageBatch = preparedFiles.every(f => f.mimeType?.toLowerCase().startsWith("image/"));
-    if (imageBatch && isLiveGeminiHost && document.readyState) {
+    if (isLiveGeminiHost && document.readyState) {
       dispatchCrossWorldEvent("__gemini_mcp_image_begin");
-      await waitForUi(() => document.readyState === "complete" && findModelSwitcherTrigger(), 7000);
-      await unthrottledSleep(900);
+      await waitForUi(
+        () =>
+          document.readyState === "complete" &&
+          Boolean(findModelSwitcherTrigger() || findChatModeControls().task || findChatModeControls().chat),
+        7000,
+      );
+      await unthrottledSleep(imageBatch ? 900 : 350);
     }
+    const expectedNames = preparedFiles.map((f) => f.name.toLowerCase());
+    const PREVIEW_SHADOW_SKIP_RE = /^(SCRIPT|STYLE|MODEL-RESPONSE|USER-QUERY|BARD-SIDENAV|CONVERSATIONS-LIST)$/i;
+    const COMPOSER_SCOPE_SEL = "uploader, xap-deferred-uploader, simplified-input-menu, input-area-v2, input-container, #composer-area";
+    const EXCLUDED_CHIP_ANCESTOR_SEL = 'rich-textarea, [contenteditable="true"], textarea, user-query, model-response, bard-sidenav, conversations-list, [role="alert"], .error-message-banner, .error-banner, mat-error, [data-test-id*="error" i], .mat-mdc-snack-bar-label, [data-test-id="error-banner"], script, style, button.send-button, chat-spark-toggle, bard-mode-switcher';
+    const UPLOAD_ERROR_TEXT_RE = /(?:failed\s+to\s+upload|upload\s+failed|could\s*n['’]?t\s+upload|unable\s+to\s+upload|cannot\s+upload|can['’]?t\s+upload|unsupported\s+(?:file|format)|file\s+(?:is\s+)?too\s+large|上传失败|无法上传|不能上传|不支持的文件|不支持的格式|文件过大)/i;
+    const NON_IMAGE_ATTACHMENT_SEL = "gem-attachment";
+    const NON_IMAGE_REMOVE_BTN_SEL = 'button[aria-label^="close " i], uploader-file-preview button[aria-label^="close " i], .file-preview-container button[aria-label^="close " i], button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], [role="button"][aria-label*="Remove attachment" i], button[aria-label*="移除文件" i], button[aria-label*="移除附件"], [role="button"][aria-label*="移除附件"], button[aria-label*="Cancel upload" i], button[aria-label*="取消上传"], button[aria-label*="Delete attachment" i], button[aria-label*="删除附件"], button[aria-label*="Delete file" i], button[aria-label*="删除文件"]';
+    const NON_IMAGE_REMOVE_SCOPE_SEL = "uploader-file-preview, uploader-file-preview-container, .file-preview-container, file-preview-container, .file-preview, gem-attachment, uploader, xap-deferred-uploader";
+    const GENERIC_CLOSE_LABEL_RE = /^close\s+(?:menu|dialog|modal|drawer|sidebar|sidenav|sheet|panel|banner|toast|tooltip|popup|search|nav|navigation|settings|window|tab|popover|overlay)\b/i;
+    const AREA_NOISE_TAGS = new Set(["back-to-bottom-fab", "condensed-tos-disclaimer", "gem-icon", "mat-icon", "div"]);
+    const PRIORITY_AREA_TAG_RE = /upload|preview|attach|file|chip/i;
+    const LEADING_FILE_BADGE_RE = /^(?:txt|pdf|csv|zip|docx?|xlsx?|pptx?|md|json|xml|html|rtf|png|jpe?g|webp|gif)/i;
+    let lastShadowHostCount = 0;
+    let selectedFileInputIndex = -1;
+
+    const matchesExpectedFilename = (textLower, expectedLower) => {
+      if (!textLower || !expectedLower) return false;
+      if (textLower.includes(expectedLower)) return true;
+      const stem = expectedLower.replace(/\.[^.]+$/, "");
+      if (stem.length >= 2 && textLower.includes(stem)) return true;
+      if (expectedLower.length > 20 && textLower.includes(expectedLower.slice(0, 16))) return true;
+      if (expectedLower.length > 20 && /(?:\.{3}|…)/.test(textLower)) {
+        const tokens = textLower.split(/[\s|,;:'"()\[\]{}]+/).filter(Boolean);
+        for (const tok of tokens) {
+          if (!/(?:\.{3}|…)/.test(tok)) continue;
+          const parts = tok.split(/(?:\.{3}|…)/);
+          if (parts.length !== 2) continue;
+          const rawPrefix = parts[0];
+          const suffix = parts[1];
+          if (rawPrefix.length < 4 || suffix.length < 4) continue;
+          const strippedPrefix = rawPrefix.replace(LEADING_FILE_BADGE_RE, "");
+          const prefixes = strippedPrefix.length >= 6 && strippedPrefix !== rawPrefix
+            ? [rawPrefix, strippedPrefix]
+            : [rawPrefix];
+          for (const prefix of prefixes) {
+            if (
+              (stem.length >= prefix.length + suffix.length &&
+                stem.startsWith(prefix) &&
+                stem.endsWith(suffix)) ||
+              (expectedLower.length >= prefix.length + suffix.length &&
+                expectedLower.startsWith(prefix) &&
+                expectedLower.endsWith(suffix))
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    const queryAllInOpenShadows = (root, selector, maxDepth = 6) => {
+      const results = [];
+      const visited = new Set();
+      let shadowCount = 0;
+      const walk = (node, depth) => {
+        if (!node || depth > maxDepth || typeof node.querySelectorAll !== "function") return;
+        let allEls = [];
+        try {
+          allEls = Array.from(node.querySelectorAll("*"));
+        } catch {
+          return;
+        }
+        for (const el of allEls) {
+          if (PREVIEW_SHADOW_SKIP_RE.test(el?.tagName || "")) continue;
+          const sr = el?.shadowRoot;
+          if (!sr || visited.has(sr) || typeof sr.querySelectorAll !== "function") continue;
+          visited.add(sr);
+          shadowCount += 1;
+          try {
+            results.push(...Array.from(sr.querySelectorAll(selector)));
+          } catch {
+            // ignore
+          }
+          walk(sr, depth + 1);
+        }
+      };
+      walk(root, 0);
+      lastShadowHostCount = shadowCount;
+      return results;
+    };
+
+    const collectOpenShadowEntries = (root, maxDepth = 6) => {
+      const entries = [];
+      const visited = new Set();
+      const walk = (node, depth, inAllowedScope) => {
+        if (!node || depth > maxDepth || typeof node.querySelectorAll !== "function") return;
+        let allEls = [];
+        try {
+          allEls = Array.from(node.querySelectorAll("*"));
+        } catch {
+          return;
+        }
+        for (const el of allEls) {
+          if (!el || PREVIEW_SHADOW_SKIP_RE.test(el?.tagName || "")) continue;
+          if (typeof el.closest === "function" && el.closest(EXCLUDED_CHIP_ANCESTOR_SEL)) continue;
+          const hostInScope =
+            inAllowedScope ||
+            Boolean(typeof el.matches === "function" && el.matches(COMPOSER_SCOPE_SEL)) ||
+            Boolean(typeof el.closest === "function" && el.closest(COMPOSER_SCOPE_SEL));
+          const sr = el?.shadowRoot;
+          if (!sr || visited.has(sr) || typeof sr.querySelectorAll !== "function") continue;
+          visited.add(sr);
+          entries.push({ shadowRoot: sr, host: el, hostInScope });
+          walk(sr, depth + 1, hostInScope);
+        }
+      };
+      walk(root, 0, false);
+      return entries;
+    };
+
+    const extractPreviewLabel = (el) => {
+      const parts = [
+        el.getAttribute("aria-label") || "",
+        el.getAttribute("title") || "",
+        el.textContent || "",
+      ];
+      if (typeof el.querySelectorAll === "function") {
+        el.querySelectorAll("[aria-label], [title]").forEach((child) => {
+          parts.push(child.getAttribute("aria-label") || "", child.getAttribute("title") || "");
+        });
+      }
+      return parts.join(" ").replace(/\s+/g, " ").trim();
+    };
+
+    const hasErrorAncestorWithin = (el, scopeRoot) => {
+      let cur = el;
+      while (cur && cur !== scopeRoot) {
+        if (typeof cur.matches === "function" && cur.matches(EXCLUDED_CHIP_ANCESTOR_SEL)) {
+          return true;
+        }
+        const txt = String(cur.textContent || "").replace(/\s+/g, " ").trim();
+        if (txt && txt.length <= 240 && UPLOAD_ERROR_TEXT_RE.test(txt)) {
+          return true;
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    const findComposerScopedFilenameChips = (rootNode) => {
+      if (imageBatch || expectedNames.length === 0 || typeof rootNode?.querySelectorAll !== "function") {
+        return [];
+      }
+      const scopes = [];
+      const seenScopes = new Set();
+      const addScope = (sc) => {
+        if (!sc || seenScopes.has(sc)) return;
+        if (typeof sc.closest === "function" && sc.closest(EXCLUDED_CHIP_ANCESTOR_SEL)) return;
+        seenScopes.add(sc);
+        scopes.push(sc);
+      };
+      for (const sc of Array.from(rootNode.querySelectorAll(COMPOSER_SCOPE_SEL))) {
+        addScope(sc);
+      }
+      const shadowEntries = collectOpenShadowEntries(rootNode);
+      for (const { shadowRoot, hostInScope } of shadowEntries) {
+        if (hostInScope) {
+          addScope(shadowRoot);
+        } else {
+          for (const sc of Array.from(shadowRoot.querySelectorAll(COMPOSER_SCOPE_SEL))) {
+            addScope(sc);
+          }
+        }
+      }
+      const matched = [];
+      const seen = new Set();
+      const visitScopeTree = (scopeRoot, node, depth, visitedShadows) => {
+        if (!node || depth > 6 || typeof node.querySelectorAll !== "function") return;
+        const candidates = [node, ...Array.from(node.querySelectorAll("*"))];
+        for (const el of candidates) {
+          if (!el || seen.has(el) || PREVIEW_SHADOW_SKIP_RE.test(el.tagName || "")) continue;
+          if (typeof el.closest === "function" && el.closest(EXCLUDED_CHIP_ANCESTOR_SEL)) continue;
+          const sr = el?.shadowRoot;
+          if (sr && !visitedShadows.has(sr) && typeof sr.querySelectorAll === "function") {
+            visitedShadows.add(sr);
+            visitScopeTree(sr, sr, depth + 1, visitedShadows);
+          }
+          // Skip containers holding excluded nodes (e.g. [role="alert"], rich-textarea, error banners)
+          // so a wrapper's aggregated textContent never leaks an excluded descendant's filename.
+          if (typeof el.querySelector === "function" && el.querySelector(EXCLUDED_CHIP_ANCESTOR_SEL)) continue;
+          if (!isVisible(el)) continue;
+          const rawLabel = [
+            el.getAttribute?.("aria-label") || "",
+            el.getAttribute?.("title") || "",
+            el.textContent || "",
+          ]
+            .join(" ")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!rawLabel || rawLabel.length > 200) continue;
+          if (UPLOAD_ERROR_TEXT_RE.test(rawLabel) || hasErrorAncestorWithin(el, scopeRoot)) continue;
+          const lower = rawLabel.toLowerCase();
+          if (expectedNames.some((n) => matchesExpectedFilename(lower, n))) {
+            seen.add(el);
+            matched.push(el);
+          }
+        }
+      };
+      for (const sc of scopes) {
+        visitScopeTree(sc, sc, 0, new Set());
+      }
+      // Keep innermost elements so an outer composer wrapper never masks distinct file chips.
+      return matched.filter(
+        (el) => !matched.some((other) => other !== el && typeof el.contains === "function" && el.contains(other)),
+      );
+    };
+
+    const collectComposerAreaTags = () => {
+      if (typeof document?.querySelectorAll !== "function") return "none";
+      const priorityTags = new Set();
+      const otherTags = new Set();
+      const recordEl = (el) => {
+        if (!el) return;
+        if (typeof el.closest === "function" && el.closest("rich-textarea, model-response, user-query, bard-sidenav")) {
+          return;
+        }
+        const tag = String(el.tagName || "").toLowerCase();
+        if (!tag || AREA_NOISE_TAGS.has(tag)) return;
+        const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
+        if (PRIORITY_AREA_TAG_RE.test(tag) || PRIORITY_AREA_TAG_RE.test(cls)) {
+          priorityTags.add(tag);
+        } else if (tag.includes("-")) {
+          otherTags.add(tag);
+        }
+      };
+      const visitedShadows = new Set();
+      const walkScope = (node, depth) => {
+        if (!node || depth > 6 || typeof node.querySelectorAll !== "function") return;
+        for (const el of Array.from(node.querySelectorAll("*"))) {
+          recordEl(el);
+          const sr = el?.shadowRoot;
+          if (sr && !visitedShadows.has(sr) && typeof sr.querySelectorAll === "function") {
+            visitedShadows.add(sr);
+            walkScope(sr, depth + 1);
+          }
+        }
+      };
+      const scopes = Array.from(document.querySelectorAll(COMPOSER_SCOPE_SEL));
+      for (const sc of scopes) {
+        walkScope(sc, 0);
+      }
+      for (const { shadowRoot, hostInScope } of collectOpenShadowEntries(document)) {
+        if (visitedShadows.has(shadowRoot)) continue;
+        if (hostInScope) {
+          visitedShadows.add(shadowRoot);
+          walkScope(shadowRoot, 1);
+        } else {
+          for (const sc of Array.from(shadowRoot.querySelectorAll(COMPOSER_SCOPE_SEL))) {
+            walkScope(sc, 1);
+          }
+        }
+      }
+      const merged = [...priorityTags, ...otherTags].slice(0, 32);
+      return merged.length > 0 ? merged.join(",") : "none";
+    };
+
+    const summarizeScottyResources = () => {
+      if (typeof performance?.getEntriesByType !== "function") return "none";
+      const entries = performance
+        .getEntriesByType("resource")
+        .filter((r) => typeof r?.name === "string" && r.name.includes("google.com/upload/"));
+      if (entries.length === 0) return "none";
+      return entries
+        .slice(0, 6)
+        .map((r) => {
+          let host = "unknown";
+          try {
+            host = new URL(r.name).host || "unknown";
+          } catch {
+            // ignore
+          }
+          const status = typeof r.responseStatus === "number" ? r.responseStatus : "na";
+          const bytes = typeof r.encodedBodySize === "number" ? r.encodedBodySize : "na";
+          const ms = typeof r.duration === "number" ? Math.round(r.duration) : "na";
+          const hasId = r.name.includes("upload_id=") ? 1 : 0;
+          return `${host}:s=${status}:b=${bytes}:ms=${ms}:id=${hasId}`;
+        })
+        .join(";");
+    };
+
+    const summarizeFileInputs = (pickedIdx) => {
+      if (typeof document?.querySelectorAll !== "function") return "none";
+      const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+      if (inputs.length === 0) return "none";
+      const menuOpen = isToolsMenuOpen();
+      return inputs
+        .slice(0, 10)
+        .map((inp, idx) => {
+          const accept = (inp.getAttribute?.("accept") || "none").replace(/\s+/g, "").slice(0, 40) || "none";
+          const parentTag = String(inp.parentElement?.tagName || "none").toLowerCase();
+          const inMenu = Boolean(
+            typeof inp.closest === "function" &&
+              inp.closest("simplified-input-menu, gem-popover, .cdk-overlay-container") &&
+              menuOpen,
+          );
+          return `${idx}${idx === pickedIdx ? "*" : ""}:accept=${accept}:parent=${parentTag}:menu=${inMenu ? 1 : 0}`;
+        })
+        .join(";");
+    };
+
+    const summarizeStemHits = () => {
+      const rootBody = document?.body || document;
+      if (!rootBody || typeof rootBody.querySelectorAll !== "function" || expectedNames.length === 0) {
+        return "none";
+      }
+      const matched = [];
+      const seen = new Set();
+      const visit = (node, depth, visitedShadows) => {
+        if (!node || depth > 6 || typeof node.querySelectorAll !== "function") return;
+        for (const el of Array.from(node.querySelectorAll("*"))) {
+          if (!el || seen.has(el) || /^(SCRIPT|STYLE)$/i.test(el.tagName || "")) continue;
+          const sr = el?.shadowRoot;
+          if (sr && !visitedShadows.has(sr) && typeof sr.querySelectorAll === "function") {
+            visitedShadows.add(sr);
+            visit(sr, depth + 1, visitedShadows);
+          }
+          const rawLabel = [
+            el.getAttribute?.("aria-label") || "",
+            el.getAttribute?.("title") || "",
+            el.textContent || "",
+          ]
+            .join(" ")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!rawLabel || rawLabel.length > 300) continue;
+          const lower = rawLabel.toLowerCase();
+          if (expectedNames.some((n) => matchesExpectedFilename(lower, n))) {
+            seen.add(el);
+            matched.push(el);
+          }
+        }
+      };
+      visit(rootBody, 0, new Set());
+      const leaves = matched.filter(
+        (el) => !matched.some((other) => other !== el && typeof el.contains === "function" && el.contains(other)),
+      );
+      if (leaves.length === 0) return "none";
+      return leaves
+        .slice(0, 8)
+        .map((el) => {
+          const tag = String(el.tagName || "unknown").toLowerCase();
+          const firstCls =
+            typeof el.className === "string"
+              ? el.className
+                  .trim()
+                  .split(/\s+/)[0]
+                  ?.replace(/[^a-zA-Z0-9_-]/g, "")
+                  .slice(0, 32) || ""
+              : "";
+          return `${tag}${firstCls ? `.${firstCls}` : ""}:vis=${isVisible(el) ? 1 : 0}`;
+        })
+        .join(";");
+    };
+
     const readUploadPreviews = () => {
       const live = imageBatch && queryFirstVisible(SELECTORS.composer);
       const scope = live && (live.closest?.(".text-input-field") || live.closest?.("#composer-area") || live.closest?.("input-area-v2") || live.closest?.("input-container"));
       const container = scope || document;
-      const raw = Array.from(container.querySelectorAll(SELECTORS.uploadPreview.join(", ")));
+      const previewSel = SELECTORS.uploadPreview.join(", ");
+      const raw = Array.from(container.querySelectorAll(previewSel));
+      if (raw.length === 0) {
+        raw.push(...queryAllInOpenShadows(container, previewSel));
+      }
       if (imageBatch) {
         // Gemini groups several tiles in one wrapper. Count distinct cards,
         // then use one remove button per image when the cards have no names.
@@ -2023,23 +3501,73 @@
         const remove = Array.from(container.querySelectorAll('button[aria-label*="移除附件"], button[aria-label*="Remove attachment" i], [role="button"][aria-label*="移除附件"], [role="button"][aria-label*="Remove attachment" i]'));
         if (remove.length > leaves.length) return remove.map(el => ({el, label: el.getAttribute("aria-label") || ""}));
         if (leaves.length) raw.splice(0, raw.length, ...leaves);
+      } else if (raw.length === 0) {
+        const containerChildSel = "uploader-file-preview-container > *, .file-preview-container > *, file-preview-container > *";
+        const childCandidates = Array.from(container.querySelectorAll(containerChildSel)).filter(
+          (el) => !(typeof el.matches === "function" && el.matches("mat-progress-spinner, .loading-spinner")),
+        );
+        if (childCandidates.length > 0) {
+          raw.push(...childCandidates);
+        } else {
+          const wrapperSel = "uploader-file-preview-container, .file-preview-container, file-preview-container";
+          const wrappers = Array.from(container.querySelectorAll(wrapperSel));
+          if (wrappers.length > 0) {
+            raw.push(...wrappers);
+          } else {
+            raw.push(...findComposerScopedFilenameChips(container));
+          }
+        }
       }
       const topLevel = raw.filter(
         (el, _, arr) => !arr.some((other) => other !== el && typeof other.contains === "function" && other.contains(el)),
       );
-      return topLevel.map((el) => {
-        const parts = [
-          el.getAttribute("aria-label") || "",
-          el.getAttribute("title") || "",
-          el.textContent || "",
-        ];
-        if (typeof el.querySelectorAll === "function") {
-          el.querySelectorAll("[aria-label], [title]").forEach((child) => {
-            parts.push(child.getAttribute("aria-label") || "", child.getAttribute("title") || "");
-          });
+      if (!imageBatch) {
+        // Gemini wraps multiple <gem-attachment> chips & close buttons inside a single <uploader-file-preview>.
+        // Prefer distinct child attachment items or scoped remove/close buttons when more numerous than topLevel.
+        const shadowEntries = collectOpenShadowEntries(container);
+        const attachSet = new Set();
+        const removeSet = new Set();
+        const acceptAttach = (el) => {
+          if (!el || (typeof el.closest === "function" && el.closest(EXCLUDED_CHIP_ANCESTOR_SEL))) return;
+          attachSet.add(el);
+        };
+        const acceptRemove = (el, inComposerShadow) => {
+          if (!el || (typeof el.closest === "function" && el.closest(EXCLUDED_CHIP_ANCESTOR_SEL))) return;
+          const aria = el.getAttribute?.("aria-label") || "";
+          if (GENERIC_CLOSE_LABEL_RE.test(aria.trim())) return;
+          const scoped =
+            inComposerShadow ||
+            Boolean(typeof el.closest === "function" && el.closest(NON_IMAGE_REMOVE_SCOPE_SEL));
+          if (!scoped) return;
+          removeSet.add(el);
+        };
+        for (const el of Array.from(container.querySelectorAll(NON_IMAGE_ATTACHMENT_SEL))) {
+          acceptAttach(el);
         }
-        return { el, label: parts.join(" ").replace(/\s+/g, " ").trim() };
-      });
+        for (const el of Array.from(container.querySelectorAll(NON_IMAGE_REMOVE_BTN_SEL))) {
+          acceptRemove(el, false);
+        }
+        for (const { shadowRoot, hostInScope } of shadowEntries) {
+          for (const el of Array.from(shadowRoot.querySelectorAll(NON_IMAGE_ATTACHMENT_SEL))) {
+            acceptAttach(el);
+          }
+          for (const el of Array.from(shadowRoot.querySelectorAll(NON_IMAGE_REMOVE_BTN_SEL))) {
+            acceptRemove(el, hostInScope);
+          }
+        }
+        const attachAll = Array.from(attachSet);
+        const attachLeaves = attachAll.filter(
+          (el) => !attachAll.some((other) => other !== el && typeof el.contains === "function" && el.contains(other)),
+        );
+        const removeBtns = Array.from(removeSet);
+        if (attachLeaves.length > topLevel.length && attachLeaves.length >= removeBtns.length) {
+          return attachLeaves.map((el) => ({ el, label: extractPreviewLabel(el) }));
+        }
+        if (removeBtns.length > topLevel.length) {
+          return removeBtns.map((el) => ({ el, label: extractPreviewLabel(el) }));
+        }
+      }
+      return topLevel.map((el) => ({ el, label: extractPreviewLabel(el) }));
     };
 
     const countCompletedScottyUploads = () => {
@@ -2058,8 +3586,18 @@
     }
     const initialScottyUploads = isLiveGeminiHost ? countCompletedScottyUploads() : 0;
     const initialPreviewCount = readUploadPreviews().length;
-    const expectedNames = preparedFiles.map((f) => f.name.toLowerCase());
-    const initialBanner = imageBatch ? findVisibleBannerText() : null;
+    const initialBanner = findVisibleBannerText();
+    const hasNonImageUploadError = () => {
+      const banner = findVisibleBannerText();
+      return Boolean(
+        banner &&
+          (UPLOAD_ERROR_TEXT_RE.test(banner) ||
+            (banner !== initialBanner &&
+              /failed|error|unable|cannot|can['’]?t|unsupported|limit|too\s+large|失败|错误|无法|不支持|过大|超出/i.test(
+                banner,
+              ))),
+      );
+    };
     const hasUploadError = () => {
       const banner = findVisibleBannerText();
       return Boolean(banner && (banner !== initialBanner || /failed|error|失败|错误/i.test(banner)));
@@ -2085,19 +3623,16 @@
         }
         return true;
       }
+      if (hasNonImageUploadError()) return false;
       if (current.length < initialPreviewCount + expectedNames.length) return false;
       const joined = current.map((p) => p.label.toLowerCase()).join(" | ");
-      return expectedNames.every((n) => {
-        const stem = n.replace(/\.[^.]+$/, "");
-        return (
-          joined.includes(n) ||
-          (stem.length >= 2 && joined.includes(stem)) ||
-          (n.length > 20 && joined.includes(n.slice(0, 16)))
-        );
-      });
+      return expectedNames.every((n) => matchesExpectedFilename(joined, n));
     };
 
     const assignToInput = (input) => {
+      const allInputs = Array.from(document.querySelectorAll?.('input[type="file"]') || []);
+      const idx = allInputs.indexOf(input);
+      if (idx >= 0) selectedFileInputIndex = idx;
       try {
         input.value = "";
       } catch {
@@ -2176,6 +3711,11 @@
     const hasMainHook = root?.getAttribute("data-gemini-mcp-hook-ready") === "1";
     const triggerMainUpload = (mode) => {
       if (!hasMainHook || !root) return false;
+      let candidateIdx = -1;
+      if (mode === "input") {
+        const allInputs = Array.from(document.querySelectorAll?.('input[type="file"]') || []);
+        candidateIdx = allInputs.indexOf(pickBestFileInput());
+      }
       root.removeAttribute("data-gemini-mcp-upload-ok");
       root.setAttribute("data-gemini-mcp-upload-mode", mode);
       // Document capture handles the command. Do not bubble to an older
@@ -2185,7 +3725,11 @@
       if (root.getAttribute("data-gemini-mcp-upload-mode") === mode) {
         window.dispatchEvent(new CustomEvent("__gemini_mcp_upload_files"));
       }
-      return Boolean(root.getAttribute("data-gemini-mcp-upload-ok"));
+      const ok = Boolean(root.getAttribute("data-gemini-mcp-upload-ok"));
+      if (ok && mode === "input" && candidateIdx >= 0) {
+        selectedFileInputIndex = candidateIdx;
+      }
+      return ok;
     };
 
     // Gemini 4 lazily mounts the active composer's <uploader> inside <simplified-input-menu> only while
@@ -2226,7 +3770,16 @@
       let attached = false;
       // Once a batch is dispatched, a missing filename or a slow thumbnail is
       // not evidence that the upload failed. Never replay it on another input.
-      const canSend = () => !(imageBatch && attached) && !arePreviewsConfirmed();
+      const hasUploadActivity = () =>
+        Boolean(
+          isLiveGeminiHost &&
+            (countCompletedScottyUploads() > initialScottyUploads ||
+              document.querySelector?.(SELECTORS.uploadSpinner.join(", ")) ||
+              hasAnyVisible(SELECTORS.uploadSpinner)),
+        );
+      // Never spray duplicate uploads across fallback inputs/drop targets once
+      // Scotty or a spinner proves the current file batch was already accepted.
+      const canSend = () => !(imageBatch && attached) && !hasUploadActivity() && !arePreviewsConfirmed();
       if (imageEditor) {
         placeSelectionInEditor(imageEditor, false);
         await nextUnthrottledTick();
@@ -2367,15 +3920,27 @@
         await waitForUi(() => !isToolsMenuOpen(), 1500);
       }
       // Image tiles may be anonymous. Allow time for rendering, not another upload.
-      const confirmed = Boolean(await waitForUi(arePreviewsConfirmed, imageBatch ? 15000 : isLiveGeminiHost ? 6000 : 4000));
+      const previewTimeoutMs = imageBatch
+        ? 15000
+        : isLiveGeminiHost
+          ? hasUploadActivity()
+            ? 10000
+            : 6000
+          : 4000;
+      const confirmed = Boolean(await waitForUi(arePreviewsConfirmed, previewTimeoutMs));
       if (!confirmed) {
         const seenLabels = readUploadPreviews().map((p) => p.label).join(";") || "none";
         const fileInputCount = document.querySelectorAll?.('input[type="file"]')?.length ?? 0;
         const scottyDelta = isLiveGeminiHost ? countCompletedScottyUploads() - initialScottyUploads : 0;
         const banner = findVisibleBannerText() || "none";
+        const nameInArea = findComposerScopedFilenameChips(document).length > 0 ? 1 : 0;
+        const areaTags = collectComposerAreaTags();
+        const scottyInfo = isLiveGeminiHost ? summarizeScottyResources() : "none";
+        const inputInfo = summarizeFileInputs(selectedFileInputIndex);
+        const stemHits = summarizeStemHits();
         throw new Error(
           `Timed out waiting for uploaded file preview(s): ${expectedNames.join(", ")} ` +
-          `[initial=${initialPreviewCount}, count=${readUploadPreviews().length}, seen=${seenLabels}, inputs=${fileInputCount}, scotty=${scottyDelta}, hook=${hasMainHook ? 1 : 0}, banner=${banner}]`,
+          `[initial=${initialPreviewCount}, count=${readUploadPreviews().length}, seen=${seenLabels}, inputs=${fileInputCount}, scotty=${scottyDelta}, hook=${hasMainHook ? 1 : 0}, banner=${banner}, nameInArea=${nameInArea}, shadow=${lastShadowHostCount}, areaTags=${areaTags}, scottyInfo=${scottyInfo}, pickedInput=${selectedFileInputIndex}, inputInfo=${inputInfo}, stemHits=${stemHits}]`,
         );
       }
 
@@ -2387,19 +3952,36 @@
         hasAnyVisible(SELECTORS.uploadSpinner);
 
       if (isLiveGeminiHost) {
-        await waitForUi(
-          () =>
-            !isUploadStillInProgress() &&
-            (countCompletedScottyUploads() >= initialScottyUploads + preparedFiles.length ||
-              Boolean(
-                document.querySelector?.(
-                  "uploader-file-preview .gem-attachment-icon, .file-preview-container .gem-attachment-icon",
-                ),
-              )),
-          20000,
+        const useStrictScottyWait = Boolean(
+          document.readyState &&
+            hasMainHook &&
+            typeof performance?.getEntriesByType === "function",
         );
-        if (imageBatch) dispatchCrossWorldEvent("__gemini_mcp_image_refresh");
-        await unthrottledSleep(imageBatch ? 1200 : 250);
+        const scottyWaitOk = useStrictScottyWait
+          ? Boolean(
+              await waitForUi(
+                () =>
+                  !isUploadStillInProgress() &&
+                  countCompletedScottyUploads() >= initialScottyUploads + preparedFiles.length,
+                18000,
+              ),
+            )
+          : false;
+        if (!scottyWaitOk) {
+          await waitForUi(
+            () =>
+              !isUploadStillInProgress() &&
+              (countCompletedScottyUploads() >= initialScottyUploads + preparedFiles.length ||
+                Boolean(
+                  document.querySelector?.(
+                    "uploader-file-preview .gem-attachment-icon, .file-preview-container .gem-attachment-icon",
+                  ),
+                )),
+            useStrictScottyWait ? 4000 : 20000,
+          );
+        }
+        if (document.readyState) dispatchCrossWorldEvent("__gemini_mcp_image_refresh");
+        await unthrottledSleep(imageBatch ? 1200 : 450);
       }
       const spinDeadline = Date.now() + (imageBatch ? 5000 : 25000);
       while (Date.now() < spinDeadline) {
@@ -2408,6 +3990,23 @@
           if (isLiveGeminiHost) await unthrottledSleep(150);
           if (imageBatch && (!arePreviewsConfirmed() || isUploadStillInProgress() || hasUploadError())) {
             throw new Error("Image previews changed or upload failed before submission; refusing to submit.");
+          }
+          if (
+            openedToolsBtn &&
+            (isToolsMenuOpen() ||
+              document.querySelector?.(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing"))
+          ) {
+            closeOpenToolsMenu(openedToolsBtn);
+            await waitForUi(
+              () =>
+                !isToolsMenuOpen() &&
+                !document.querySelector?.(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing"),
+              2000,
+            );
+            if (isLiveGeminiHost && document.readyState) {
+              dispatchCrossWorldEvent("__gemini_mcp_image_refresh");
+              await unthrottledSleep(200);
+            }
           }
           return { uploaded: preparedFiles.length };
         }
@@ -2492,14 +4091,31 @@
 
     const isLiveGeminiHost = window.location?.hostname === "gemini.google.com";
     if (isLiveGeminiHost) {
+      if (
+        document.readyState &&
+        document.hidden &&
+        document.documentElement?.getAttribute?.("data-gemini-image-render") !== "active"
+      ) {
+        dispatchCrossWorldEvent("__gemini_mcp_image_begin");
+      }
       // Dismiss any lingering CDK menu/drawer backdrop before interacting with Quill
       if (typeof document.querySelector === "function" && document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")) {
         closeOverlayEscape();
-        await nextUnthrottledTick();
+        await waitForUi(
+          () => !document.querySelector?.(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing"),
+          1500,
+        );
       }
-      // Wait for Gemini's session/model controller (`_.bw()`) to hydrate on cold background tabs
-      // so neither Send click nor Quill Enter handler drops the submission.
-      await waitForUi(() => Boolean(findModelSwitcherTrigger()), 18000);
+      // Wait for Gemini's session/model controller or /app Chat|Task toggle to hydrate on cold background tabs
+      // (zero-state /app lazily mounts bard-mode-switcher only after prompt injection).
+      await waitForUi(
+        () => {
+          if (findModelSwitcherTrigger()) return true;
+          const modeBtns = findChatModeControls();
+          return Boolean((modeBtns.task || modeBtns.chat) && document.readyState === "complete");
+        },
+        18000,
+      );
       if (beforeProbe.userCount === 0 && beforeProbe.responseCount === 0 && document.readyState !== "complete") {
         await waitForUi(() => document.readyState === "complete", 4000);
       }
@@ -2552,18 +4168,35 @@
           isLiveGeminiHost ||
             (typeof composer.closest === "function" && composer.closest("rich-textarea")),
         );
+      const readRawComposer = () => {
+        refreshComposer();
+        const raw = String(
+          isTextInput() ? composer.value : composer.innerText || composer.textContent || "",
+        );
+        return raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
+      };
       const clearComposerSafe = async () => {
-        if (readComposer().length === 0) return;
+        if (readRawComposer().length === 0) return;
         dispatchCrossWorldEvent("__gemini_mcp_clear_composer");
         await nextUnthrottledTick();
-        if (readComposer().length === 0) return;
+        if (readRawComposer().length === 0) {
+          if (isLiveGeminiHost && document.readyState) {
+            nudgeHiddenTimeline(true);
+            await unthrottledSleep(150);
+          }
+          return;
+        }
         placeSelectionInEditor(composer, true);
         if (typeof document.execCommand === "function") {
           document.execCommand("delete", false);
         }
-        if (readComposer().length > 0 && !isQuillEditor()) {
+        if (readRawComposer().length > 0 && !isQuillEditor()) {
           composer.innerHTML = "<p><br></p>";
           await nextUnthrottledTick();
+        }
+        if (isLiveGeminiHost && document.readyState) {
+          nudgeHiddenTimeline(true);
+          await unthrottledSleep(150);
         }
       };
 
@@ -2643,13 +4276,84 @@
     }
 
     // Upload completion and menu dismissal can replace the submit element.
-    // Let the active composer settle, then reacquire its live button.
-    let sendBtn = await waitForUi(findSendButton, 4000);
-    if (isLiveGeminiHost && sendBtn) {
-      await unthrottledSleep(400);
+    // Wait for any lingering overlay/upload spinner to clear and stabilize on the live submit button.
+    const findLiveSendButton = () => {
       refreshComposer();
       const scope = composer.closest?.("input-area-v2, input-container, #composer-area");
-      sendBtn = await waitForUi(() => (scope && queryFirstVisible(SELECTORS.sendButton, scope, isCandidateSendButton)) || findSendButton(), 4000);
+      const hasGemSendHost = Boolean(
+        (scope && scope.querySelector?.("gem-icon-button.send-button")) ||
+          document.querySelector?.("gem-icon-button.send-button"),
+      );
+      if (hasGemSendHost) {
+        const submitSel = ['gem-icon-button.send-button.submit button:not([disabled]):not([aria-disabled="true"])'];
+        const readySubmit =
+          (scope && queryFirstVisible(submitSel, scope, isCandidateSendButton)) ||
+          queryFirstVisible(submitSel, document, isCandidateSendButton);
+        if (readySubmit) return readySubmit;
+      }
+      return (scope && queryFirstVisible(SELECTORS.sendButton, scope, isCandidateSendButton)) || findSendButton();
+    };
+    if (isLiveGeminiHost) {
+      if (typeof document.querySelector === "function" && document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")) {
+        closeOverlayEscape();
+        await waitForUi(
+          () => !document.querySelector?.(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing"),
+          1500,
+        );
+      }
+      const spinnerSel = SELECTORS.uploadSpinner.join(", ");
+      if (document.querySelector?.(spinnerSel) || hasAnyVisible(SELECTORS.uploadSpinner)) {
+        await waitForUi(
+          () => !document.querySelector?.(spinnerSel) && !hasAnyVisible(SELECTORS.uploadSpinner),
+          5000,
+        );
+      }
+    }
+    let sendBtn = await waitForUi(findLiveSendButton, 4000);
+    if (isLiveGeminiHost && sendBtn) {
+      if (document.readyState) dispatchCrossWorldEvent("__gemini_mcp_image_refresh");
+      nudgeHiddenTimeline(true);
+      const settleStart = Date.now();
+      let settleDeadline = settleStart + 4000;
+      const maxSettleDeadline = settleStart + 6500;
+      let prevBtn = sendBtn;
+      let prevTop = Math.round(sendBtn.getBoundingClientRect?.()?.top ?? 0);
+      while (Date.now() < settleDeadline) {
+        await unthrottledSleep(400);
+        nudgeHiddenTimeline();
+        const nextBtn = findLiveSendButton();
+        if (!nextBtn) {
+          prevBtn = null;
+          continue;
+        }
+        const nextTop = Math.round(nextBtn.getBoundingClientRect?.()?.top ?? 0);
+        const gemHost = nextBtn.closest?.("gem-icon-button.send-button");
+        if (
+          gemHost &&
+          !gemHost.classList?.contains?.("submit") &&
+          settleDeadline < maxSettleDeadline
+        ) {
+          settleDeadline = Math.min(maxSettleDeadline, Date.now() + 2000);
+        }
+        const waitingForSubmitClass =
+          Boolean(gemHost && !gemHost.classList?.contains?.("submit")) &&
+          Date.now() + 1500 < settleDeadline;
+        if (
+          nextBtn === prevBtn &&
+          nextTop === prevTop &&
+          isCandidateSendButton(nextBtn) &&
+          !waitingForSubmitClass
+        ) {
+          sendBtn = nextBtn;
+          break;
+        }
+        prevBtn = nextBtn;
+        prevTop = nextTop;
+        sendBtn = nextBtn;
+      }
+      if (!sendBtn || !isCandidateSendButton(sendBtn)) {
+        sendBtn = await waitForUi(findLiveSendButton, 4000);
+      }
     }
     if (!sendBtn) {
       throw new Error("Send button did not become enabled/clickable.");
@@ -2666,9 +4370,22 @@
       const banner = findVisibleBannerText();
       return Boolean(banner && banner !== beforeProbe.bannerText && QUOTA_RE.test(banner));
     };
+    const beforeHref = window.location?.href || "";
+    const countStreamGenerateRequests = () => {
+      if (typeof performance?.getEntriesByType !== "function") return 0;
+      return performance
+        .getEntriesByType("resource")
+        .filter((r) => typeof r.name === "string" && /StreamGenerate/i.test(r.name))
+        .length;
+    };
+    const initialStreamRequests = isLiveGeminiHost ? countStreamGenerateRequests() : 0;
+    const hasMainEnterHook =
+      document.documentElement?.getAttribute?.("data-gemini-mcp-hook-ready") === "1";
+
     // Some button implementations commit on pointerdown. Never refill the
-    // editor, replay Enter or click again after an uncertain submission.
+    // editor or click again after an uncertain submission.
     const ready = () => !hasSubmitted() && composerMatchesExpected() && isCandidateSendButton(sendBtn);
+    let dispatchAttempted = false;
     if (isLiveGeminiHost && typeof PointerEvent === "function" && typeof MouseEvent === "function") {
       const box = sendBtn.getBoundingClientRect();
       const init = { bubbles: true, cancelable: true, composed: true, view: window,
@@ -2676,16 +4393,63 @@
         clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
       for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
         if (!ready()) break;
+        dispatchAttempted = true;
         const EventType = type.startsWith("pointer") ? PointerEvent : MouseEvent;
         const accepted = sendBtn.dispatchEvent(new EventType(type, { ...init, buttons: type.endsWith("down") ? 1 : 0 }));
         if (accepted && type === "mousedown" && ready()) sendBtn.focus?.({preventScroll:true});
       }
       await nextUnthrottledTick();
     }
-    if (ready()) sendBtn.click();
+    if (!dispatchAttempted && !hasSubmitted() && composerMatchesExpected() && !isCandidateSendButton(sendBtn)) {
+      const freshBtn = findLiveSendButton();
+      if (freshBtn) sendBtn = freshBtn;
+    }
+    if (ready()) {
+      dispatchAttempted = true;
+      sendBtn.click();
+    }
     nudgeHiddenTimeline();
-    if (isLiveGeminiHost && !(await waitForUi(hasSubmitted, 18000)) && readComposer().length > 0) {
-      throw new Error("Gemini composer did not submit the prompt in the background tab. No automatic replay. render=" + document.documentElement?.getAttribute?.("data-gemini-image-render"));
+    if (isLiveGeminiHost) {
+      let submitted = false;
+      let enterFallbackFired = false;
+      const hasLiveSendCandidate = () =>
+        isCandidateSendButton(sendBtn) || Boolean(findLiveSendButton());
+      if (document.readyState && hasMainEnterHook) {
+        submitted = Boolean(await waitForUi(hasSubmitted, 4500));
+        if (
+          !submitted &&
+          composerMatchesExpected() &&
+          (window.location?.href || "") === beforeHref &&
+          countStreamGenerateRequests() === initialStreamRequests &&
+          !hasAnyVisible(SELECTORS.stopButton) &&
+          hasLiveSendCandidate()
+        ) {
+          enterFallbackFired = true;
+          dispatchCrossWorldEvent("__gemini_mcp_image_refresh");
+          refreshComposer();
+          placeSelectionInEditor(composer, false);
+          dispatchCrossWorldEvent("__gemini_mcp_press_enter");
+          nudgeHiddenTimeline(true);
+          submitted = Boolean(await waitForUi(hasSubmitted, 13500));
+        } else if (!submitted) {
+          submitted = Boolean(await waitForUi(hasSubmitted, 13500));
+        }
+      } else {
+        submitted = Boolean(await waitForUi(hasSubmitted, 18000));
+      }
+      if (!submitted && readComposer().length > 0) {
+        const streamDelta = countStreamGenerateRequests() - initialStreamRequests;
+        const btnHost = sendBtn?.closest?.("gem-icon-button.send-button");
+        const btnState = !sendBtn
+          ? "none"
+          : `${sendBtn.isConnected ? "conn" : "det"}:${btnHost ? (btnHost.classList?.contains?.("submit") ? "submit" : "nosubmit") : "plain"}`;
+        const banner = findVisibleBannerText() || "none";
+        throw new Error(
+          "Gemini composer did not submit the prompt in the background tab. No automatic replay. render=" +
+            document.documentElement?.getAttribute?.("data-gemini-image-render") +
+            ` [stream=${streamDelta}, enter=${enterFallbackFired ? 1 : 0}, hook=${hasMainEnterHook ? 1 : 0}, btn=${btnState}, dispatched=${dispatchAttempted ? 1 : 0}, hidden=${document.hidden ? 1 : 0}, focus=${typeof document.hasFocus === "function" && document.hasFocus() ? 1 : 0}, ml=${expected.includes("\n") ? 1 : 0}, len=${expected.length}, banner=${banner}]`,
+        );
+      }
     }
 
     // Keep delayed submissions pollable under the server's existing job lease.
@@ -2810,23 +4574,38 @@
           return await selectModel(message.model);
         case "set_feature":
           return await setFeature(message.feature);
+        case "set_chat_mode":
+          return await setChatMode(message.mode);
+        case "handle_task_approval":
+          return await handleTaskApproval(message.decision);
         case "upload_files": {
           const files = message.files || [];
-          const images = message.__claimManagedTab && files.length && files.every(f => f.mimeType?.toLowerCase().startsWith("image/"));
+          const hasRenderLease = Boolean(message.__claimManagedTab && files.length);
           let ready = false;
           try {
             const result = await uploadFiles(files);
             ready = result.uploaded === files.length;
             return result;
           } finally {
-            if (images && !ready) dispatchCrossWorldEvent("__gemini_mcp_image_end");
+            if (
+              !ready &&
+              (hasRenderLease ||
+                document.documentElement?.getAttribute?.("data-gemini-image-render") === "active")
+            ) {
+              dispatchCrossWorldEvent("__gemini_mcp_image_end");
+            }
           }
         }
         case "submit_prompt":
           try {
             return await submitPrompt(message.prompt || "");
           } finally {
-            if (message.__claimManagedTab) dispatchCrossWorldEvent("__gemini_mcp_image_end");
+            if (
+              message.__claimManagedTab ||
+              document.documentElement?.getAttribute?.("data-gemini-image-render") === "active"
+            ) {
+              dispatchCrossWorldEvent("__gemini_mcp_image_end");
+            }
           }
         case "confirm_research_plan":
           return await confirmResearchPlan();
@@ -2837,6 +4616,7 @@
             message.index,
             Boolean(message.includeThoughts),
             Boolean(message.extractImages),
+            Boolean(message.extractArtifacts),
           );
         case "extract_raw_conversation":
           return await extractRawConversation(
