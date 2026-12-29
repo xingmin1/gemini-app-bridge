@@ -1728,8 +1728,10 @@ it("extracts cloud sandbox files from hNvQHb cand[12]['59'] and resObj[12]['36']
 // ---------------------------------------------------------------------------
 it("acquires hidden render lease for non-image uploads, awaits Upload & tools overlay dismissal, and releases lease on submit or error", async () => {
   const crossWorldEvents: string[] = [];
+  const resources: { name: string }[] = [];
   const h = await createContentHarness({
     url: "https://gemini.google.com/app",
+    getResourceEntries: () => resources,
     onDocumentDispatchEvent: (evt) => {
       if (typeof evt?.type === "string" && evt.type.startsWith("__gemini_mcp_")) {
         crossWorldEvents.push(evt.type);
@@ -1742,6 +1744,7 @@ it("acquires hidden render lease for non-image uploads, awaits Upload & tools ov
     },
   });
 
+  h.docEl.setAttribute("data-gemini-mcp-hook-ready", "1");
   const inputArea = new MockElement(["input-area-v2"], "", {}, h.body, "INPUT-AREA-V2");
   const modeRow = new MockElement(["chat-spark-toggle", "gem-segmented-button"], "", {}, inputArea);
   new MockElement(["chat-spark-toggle button", "gem-segmented-button button", "button"], "Task", { "aria-pressed": "true" }, modeRow, "BUTTON");
@@ -1789,6 +1792,7 @@ it("acquires hidden render lease for non-image uploads, awaits Upload & tools ov
           h.body.querySelectorAll = (sel: string) => {
             if (sel.includes("loading-spinner") && ++checks >= 2 && spinner.isConnected) {
               spinner.remove();
+              resources.push({ name: "https://push.clients6.google.com/upload/?upload_id=render_test" });
             }
             return origQsa(sel);
           };
@@ -4047,7 +4051,10 @@ it("fires Enter fallback when send button detaches with zero StreamGenerate, sen
 // ---------------------------------------------------------------------------
 it("detects .zip uploads via container/custom-chip/open-Shadow-DOM previews, stops duplicate Scotty uploads, and includes diagnostics on miss", async () => {
   // (a) Non-standard custom chip tag carrying exact .zip filename inside input-area-v2
-  const hChip = await createContentHarness({ url: "https://gemini.google.com/app" });
+  const chipResources: { name: string }[] = [];
+  const hChip = await createContentHarness({
+    url: "https://gemini.google.com/app", getResourceEntries: () => chipResources,
+  });
   hChip.docEl.setAttribute("data-gemini-mcp-hook-ready", "1");
   const area = new MockElement(["input-area-v2"], "", {}, hChip.body, "INPUT-AREA-V2");
   const mode = new MockElement(["chat-spark-toggle", "gem-segmented-button"], "", {}, area);
@@ -4058,6 +4065,7 @@ it("detects .zip uploads via container/custom-chip/open-Shadow-DOM previews, sto
   input.dispatchEvent.mockImplementation((evt: any) => {
     if (evt?.type === "change") {
       new MockElement(["xap-renamed-chip"], "rum_ctx_memory.zip", { "aria-label": "rum_ctx_memory.zip" }, uploader, "XAP-RENAMED-CHIP");
+      chipResources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic_0" });
     }
     return true;
   });
@@ -4070,7 +4078,11 @@ it("detects .zip uploads via container/custom-chip/open-Shadow-DOM previews, sto
   ).resolves.toEqual({ uploaded: 1 });
 
   // (b) Open shadowRoot preview + extended button[aria-label*="移除附件"]
-  const hShadow = await createContentHarness({ url: "https://gemini.google.com/app" });
+  const shadowResources: { name: string }[] = [];
+  const hShadow = await createContentHarness({
+    url: "https://gemini.google.com/app", getResourceEntries: () => shadowResources,
+  });
+  hShadow.docEl.setAttribute("data-gemini-mcp-hook-ready", "1");
   const sArea = new MockElement(["input-area-v2"], "", {}, hShadow.body, "INPUT-AREA-V2");
   const sMode = new MockElement(["chat-spark-toggle", "gem-segmented-button"], "", {}, sArea);
   new MockElement(["chat-spark-toggle button", "gem-segmented-button button", "button"], "Task", { "aria-pressed": "true" }, sMode, "BUTTON");
@@ -4082,6 +4094,7 @@ it("detects .zip uploads via container/custom-chip/open-Shadow-DOM previews, sto
   sInput.dispatchEvent.mockImplementation((evt: any) => {
     if (evt?.type === "change") {
       new MockElement(['button[aria-label*="移除附件"]', "button"], "rum_ctx_memory.zip", { "aria-label": "移除附件 rum_ctx_memory.zip" }, sRoot, "BUTTON");
+      shadowResources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic_0" });
     }
     return true;
   });
@@ -4401,7 +4414,11 @@ it("retains fast_rpc job handle with original error and structured warn after so
 // ---------------------------------------------------------------------------
 it("counts multiple gem-attachment/close items inside one uploader-file-preview, matches middle-ellipsis extensionless chips, and rejects error banners", async () => {
   // (a) Exact task-297 replica: single <uploader-file-preview> wrapping 2 <gem-attachment> + 2 close <stem> buttons
-  const hMulti = await createContentHarness({ url: "https://gemini.google.com/app" });
+  const multiResources: { name: string }[] = [];
+  const hMulti = await createContentHarness({
+    url: "https://gemini.google.com/app", getResourceEntries: () => multiResources,
+  });
+  hMulti.docEl.setAttribute("data-gemini-mcp-hook-ready", "1");
   const mArea = new MockElement(["input-area-v2"], "", {}, hMulti.body, "INPUT-AREA-V2");
   const mMode = new MockElement(["chat-spark-toggle", "gem-segmented-button"], "", {}, mArea);
   new MockElement(["chat-spark-toggle button", "gem-segmented-button button", "button"], "Task", { "aria-pressed": "true" }, mMode, "BUTTON");
@@ -4411,6 +4428,8 @@ it("counts multiple gem-attachment/close items inside one uploader-file-preview,
   mInput.dispatchEvent.mockImplementation((evt: any) => {
     if (evt?.type === "change") {
       const preview = new MockElement(["uploader-file-preview"], "", {}, mUploader, "UPLOADER-FILE-PREVIEW");
+      multiResources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic_0" });
+      multiResources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic_1" });
       const a1 = new MockElement(["gem-attachment"], "TXTtarget_ch08_r3-md", {}, preview, "GEM-ATTACHMENT");
       new MockElement(['button[aria-label^="close " i]', 'uploader-file-preview button[aria-label^="close " i]', "button"], "", { "aria-label": "close target_ch08_r3-md" }, a1, "BUTTON");
       const a2 = new MockElement(["gem-attachment"], "TXTctx_ch08-md", {}, preview, "GEM-ATTACHMENT");
@@ -4431,7 +4450,11 @@ it("counts multiple gem-attachment/close items inside one uploader-file-preview,
 
   // (b) Exact b6b8da42 replica: long .txt filename stripped of extension & middle-ellipsized (ASCII ... and Unicode …) in light DOM & open ShadowRoot
   for (const mode of ["ascii_light", "unicode_shadow"] as const) {
-    const hEll = await createContentHarness({ url: "https://gemini.google.com/app" });
+    const ellipsisResources: { name: string }[] = [];
+    const hEll = await createContentHarness({
+      url: "https://gemini.google.com/app", getResourceEntries: () => ellipsisResources,
+    });
+    hEll.docEl.setAttribute("data-gemini-mcp-hook-ready", "1");
     const eArea = new MockElement(["input-area-v2"], "", {}, hEll.body, "INPUT-AREA-V2");
     const eMode = new MockElement(["chat-spark-toggle", "gem-segmented-button"], "", {}, eArea);
     new MockElement(["chat-spark-toggle button", "gem-segmented-button button", "button"], "Task", { "aria-pressed": "true" }, eMode, "BUTTON");
@@ -4448,6 +4471,7 @@ it("counts multiple gem-attachment/close items inside one uploader-file-preview,
       if (evt?.type === "change") {
         const chipText = mode === "ascii_light" ? "owner_peda...0261217-md" : "TXTowner_peda…0261217-md";
         new MockElement(["xap-renamed-chip"], chipText, { "aria-label": chipText }, targetParent, "XAP-RENAMED-CHIP");
+        ellipsisResources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic_0" });
       }
       return true;
     });
@@ -4494,7 +4518,10 @@ it("counts multiple gem-attachment/close items inside one uploader-file-preview,
   }
 
   // (d) initialPreviewCount > 0: 1 pre-existing attachment + 2 new .txt attachments inside one uploader-file-preview
-  const hInit = await createContentHarness({ url: "https://gemini.google.com/app" });
+  const hInitResources: { name: string }[] = [];
+  const hInit = await createContentHarness({
+    url: "https://gemini.google.com/app", getResourceEntries: () => hInitResources,
+  });
   const iArea = new MockElement(["input-area-v2"], "", {}, hInit.body, "INPUT-AREA-V2");
   const iMode = new MockElement(["chat-spark-toggle", "gem-segmented-button"], "", {}, iArea);
   new MockElement(["chat-spark-toggle button", "gem-segmented-button button", "button"], "Task", { "aria-pressed": "true" }, iMode, "BUTTON");
@@ -4506,6 +4533,8 @@ it("counts multiple gem-attachment/close items inside one uploader-file-preview,
   const iInput = new MockElement(['uploader > input[type="file"]', 'input[type="file"]'], "", { accept: ".txt,.md" }, iUploader, "INPUT");
   iInput.dispatchEvent.mockImplementation((evt: any) => {
     if (evt?.type === "change") {
+      hInitResources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic_0" });
+      hInitResources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic_1" });
       const a1 = new MockElement(["gem-attachment"], "TXTtarget_ch08_r3-md", {}, iPreview, "GEM-ATTACHMENT");
       new MockElement(['button[aria-label^="close " i]', 'uploader-file-preview button[aria-label^="close " i]', "button"], "", { "aria-label": "close target_ch08_r3-md" }, a1, "BUTTON");
       const a2 = new MockElement(["gem-attachment"], "TXTctx_ch08-md", {}, iPreview, "GEM-ATTACHMENT");
@@ -4525,7 +4554,10 @@ it("counts multiple gem-attachment/close items inside one uploader-file-preview,
   ).resolves.toEqual({ uploaded: 2 });
 
   // (e) Valid chip coexisting with an empty/hidden [role="alert"] inside input-area-v2 still passes
-  const hCoexist = await createContentHarness({ url: "https://gemini.google.com/app" });
+  const hCoexistResources: { name: string }[] = [];
+  const hCoexist = await createContentHarness({
+    url: "https://gemini.google.com/app", getResourceEntries: () => hCoexistResources,
+  });
   const cArea = new MockElement(["input-area-v2"], "", {}, hCoexist.body, "INPUT-AREA-V2");
   const cMode = new MockElement(["chat-spark-toggle", "gem-segmented-button"], "", {}, cArea);
   new MockElement(["chat-spark-toggle button", "gem-segmented-button button", "button"], "Task", { "aria-pressed": "true" }, cMode, "BUTTON");
@@ -4536,6 +4568,7 @@ it("counts multiple gem-attachment/close items inside one uploader-file-preview,
   const cInput = new MockElement(['uploader > input[type="file"]', 'input[type="file"]'], "", { accept: ".txt" }, cUploader, "INPUT");
   cInput.dispatchEvent.mockImplementation((evt: any) => {
     if (evt?.type === "change") {
+      hCoexistResources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic_0" });
       new MockElement(["xap-renamed-chip"], "target_ch08_r3-md", { "aria-label": "target_ch08_r3-md" }, cUploader, "XAP-RENAMED-CHIP");
     }
     return true;
@@ -5171,11 +5204,24 @@ it("a selected Task with no model button throws the logged error before opening 
   expect(editor.value).toBe("");
 });
 
-it("keeps an unconfirmed Task from the content listener through the driver pollable under one ID", async () => {
+it.each([
+  { scenario: "slow upload completes, and an attempted send with timing is followed by a late DOM turn",
+    uploadAt: 19_500, fails: false, uploadError: null, streamEntries: 1 },
+  { scenario: "an attempted send without a resource timing is also kept under one ID",
+    uploadAt: 2_500, fails: false, uploadError: null, streamEntries: 0 },
+  { scenario: "preview and icon without observed completion never sends",
+    uploadAt: Infinity, fails: false, uploadError: "UPLOAD_NOT_READY", streamEntries: 0 },
+  { scenario: "visible upload failure after preview never sends",
+    uploadAt: 2_500, fails: true, uploadError: "UPLOAD_FAILED", streamEntries: 0 },
+])("handles Task across upload, content, background and driver: $scenario", async ({ uploadAt, fails, uploadError, streamEntries }) => {
   const events: string[] = [];
+  const resources: { name: string }[] = [];
+  let fileDispatches = 0;
+  let uploadStarted = 0;
+  let observedUpload = false;
   const h = await createContentHarness({
     url: "https://gemini.google.com/app",
-    getResourceEntries: () => [],
+    getResourceEntries: () => resources,
     onDocumentDispatchEvent: (evt) => events.push(evt.type),
   });
   h.docEl.setAttribute("data-gemini-mcp-hook-ready", "1");
@@ -5190,6 +5236,34 @@ it("keeps an unconfirmed Task from the content listener through the driver polla
   });
   const host = new MockElement(["gem-icon-button.send-button", "gem-icon-button.send-button.submit"], "", { class: "send-button submit" }, area, "GEM-ICON-BUTTON");
   const button = new MockElement(['gem-icon-button.send-button.submit button:not([disabled]):not([aria-disabled="true"])', "button"], "Send", { "aria-label": "Send message" }, host, "BUTTON");
+  h.docEl.dispatchEvent.mockImplementation((evt: any) => {
+    if (evt.type === "__gemini_mcp_upload_files") {
+      const mode = h.docEl.getAttribute("data-gemini-mcp-upload-mode");
+      h.docEl.removeAttribute("data-gemini-mcp-upload-mode");
+      if (mode === "input") {
+        fileDispatches += 1;
+        uploadStarted = h.getTime();
+        h.docEl.setAttribute("data-gemini-mcp-upload-ok", "input");
+        const preview = new MockElement(["uploader-file-preview"], "brief.zip", {}, area);
+        new MockElement(["uploader-file-preview .gem-attachment-icon", ".gem-attachment-icon"], "", {}, preview);
+      }
+    }
+    return true;
+  });
+  h.sendMessage.mockImplementation((msg: any, done: (r: any) => void) => {
+    if (msg.type === "sw_sleep") {
+      h.advanceTime(Number(msg.ms) || 0);
+      if (uploadStarted && !observedUpload && h.getTime() - uploadStarted >= uploadAt) {
+        observedUpload = true;
+        resources.push({ name: "https://push.clients6.google.com/upload/?upload_id=synthetic" });
+        if (fails) new MockElement(['[role="alert"]'], "Upload failed", {}, area);
+      }
+    }
+    done({ ok: true });
+  });
+  button.clickHandler = () => {
+    if (streamEntries) resources.push({ name: "https://gemini.google.com/example/StreamGenerate" });
+  };
   const prompts: unknown[] = [];
   const bg = createBackgroundHarness(await readFile("extension/background.js", "utf8"), {
     fetchImpl: async () => { throw new Error("Unexpected external request"); },
@@ -5199,10 +5273,11 @@ it("keeps an unconfirmed Task from the content listener through the driver polla
     },
   });
   const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-unconfirmed-"));
-  const upload = path.join(dir, "brief.md");
+  const upload = path.join(dir, "brief.zip");
   await writeFile(upload, "Synthetic attachment");
   const cfg = { appUrl: "https://gemini.google.com/app", quiescenceMs: 50, outputRoot: dir };
   const extension = new ExtensionDriver(cfg as any, {} as any, {
+    isClientConnected: () => true,
     callRpc: async (method: string, params: object) => JSON.parse(JSON.stringify(
       await bg.context.handleRpcMethod(method, JSON.parse(JSON.stringify(params))),
     )),
@@ -5212,13 +5287,7 @@ it("keeps an unconfirmed Task from the content listener through the driver polla
     currentModel: "Helium", chatMode: "task", connectionMode: "extension",
   };
   const started = vi.fn(async () => ({ temporaryActive: false }));
-  const uploaded = vi.fn(async () => ({}));
-  const emptyProbe: StreamProbe = {
-    userCount: 0, responseCount: 0, stopVisible: false, busyVisible: false, actionBarVisible: false,
-    researchPlanVisible: false, lastHtmlLength: 0, lastHtmlHash: "", lastHtmlNonEmpty: false,
-    bannerText: null, quotaLimited: false,
-  };
-  let late = false;
+  const uploaded = vi.fn(extension.uploadFiles.bind(extension));
   let now = Date.now();
   const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
   const manager = new JobManager({
@@ -5232,20 +5301,37 @@ it("keeps an unconfirmed Task from the content listener through the driver polla
     selectModel: async () => ({ selectedModel: "Helium" }),
     uploadFiles: uploaded,
     submitPrompt: extension.submitPrompt.bind(extension),
-    pollTurnState: async () => late ? {
-      session: { ...ready, url: cfg.appUrl + "/late_synthetic", conversationId: "late_synthetic" },
-      probe: { ...emptyProbe, userCount: 1, responseCount: 1, actionBarVisible: true, taskGoalStatus: "Task completed", lastHtmlLength: 23, lastHtmlHash: "late", lastHtmlNonEmpty: true, quietElapsedMs: 15_000 },
-    } : { session: ready, probe: emptyProbe },
+    pollTurnState: extension.pollTurnState.bind(extension),
     extractRawTurn: async () => ({ cleanedHtml: "<p>Late reply</p>", plainText: "Late reply", codeBlocks: [] }),
   } as unknown as GeminiDriver, new SessionStore(path.join(dir, "sessions.json")));
   try {
-    const asked = await manager.submitAsk({ prompt: "Synthetic Task", mode: "task", model: "Helium", files: [upload], keepInHistory: true });
+    const ask = manager.submitAsk({ prompt: "Synthetic Task", mode: "task", model: "Helium", files: [upload], keepInHistory: true });
+    if (uploadError) {
+      await expect(ask).rejects.toThrow(uploadError);
+      expect(fileDispatches).toBe(1);
+      expect(uploaded).toHaveBeenCalledTimes(1);
+      expect(prompts).toEqual([]);
+      expect(button.click).not.toHaveBeenCalled();
+      expect(events).not.toContain("__gemini_mcp_press_enter");
+      return;
+    }
+    const asked = await ask;
+    expect(observedUpload).toBe(true);
+    expect(fileDispatches).toBe(1);
     expect(asked).toMatchObject({ ok: true, handedOffToAsync: true, note: expect.stringContaining("SUBMISSION_UNCONFIRMED"), job: { status: "running" } });
+    expect(asked.note).toContain(`[dispatch=click, streamTimingDelta=${streamEntries}]`);
     const id = asked.job!.jobId;
     expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({ jobId: id, status: "running" });
-    late = true;
-    expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({ jobId: id, status: "running" });
-    now += 5_000;
+    new MockElement(["user-query"], "Synthetic Task", {}, h.body, "USER-QUERY");
+    h.location.href += "/late_synthetic";
+    expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({
+      jobId: id, status: "running", conversationId: "late_synthetic", turnIndex: null,
+    });
+    const response = new MockElement(["model-response"], "", {}, h.body, "MODEL-RESPONSE");
+    new MockElement(["message-content"], "Late reply", {}, response, "MESSAGE-CONTENT");
+    new MockElement(["message-actions"], "", {}, response, "MESSAGE-ACTIONS");
+    expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({ jobId: id, status: "running", turnIndex: 0 });
+    now += 7_000;
     expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({ jobId: id, status: "completed", response: { markdown: "Late reply" } });
     expect(started).toHaveBeenCalledTimes(1);
     expect(uploaded).toHaveBeenCalledTimes(1);

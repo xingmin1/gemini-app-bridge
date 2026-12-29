@@ -3131,6 +3131,7 @@
     }
     const expectedNames = preparedFiles.map((f) => f.name.toLowerCase());
     const PREVIEW_SHADOW_SKIP_RE = /^(SCRIPT|STYLE|MODEL-RESPONSE|USER-QUERY|BARD-SIDENAV|CONVERSATIONS-LIST)$/i;
+    const taskFileBatch = isLiveGeminiHost && !imageBatch && getActiveChatMode() === "task";
     const COMPOSER_SCOPE_SEL = "uploader, xap-deferred-uploader, simplified-input-menu, input-area-v2, input-container, #composer-area";
     const EXCLUDED_CHIP_ANCESTOR_SEL = 'rich-textarea, [contenteditable="true"], textarea, user-query, model-response, bard-sidenav, conversations-list, [role="alert"], .error-message-banner, .error-banner, mat-error, [data-test-id*="error" i], .mat-mdc-snack-bar-label, [data-test-id="error-banner"], script, style, button.send-button, chat-spark-toggle, bard-mode-switcher';
     const UPLOAD_ERROR_TEXT_RE = /(?:failed\s+to\s+upload|upload\s+failed|could\s*n['’]?t\s+upload|unable\s+to\s+upload|cannot\s+upload|can['’]?t\s+upload|unsupported\s+(?:file|format)|file\s+(?:is\s+)?too\s+large|上传失败|无法上传|不能上传|不支持的文件|不支持的格式|文件过大)/i;
@@ -3951,32 +3952,31 @@
         Boolean(document.querySelector?.(uploadSpinnerSelector)) ||
         hasAnyVisible(SELECTORS.uploadSpinner);
 
+      const useStrictScottyWait = Boolean(
+        document.readyState && hasMainHook && typeof performance?.getEntriesByType === "function",
+      );
+      const hasScottyCompletion = () =>
+        countCompletedScottyUploads() >= initialScottyUploads + preparedFiles.length;
+      // Do not substitute a preview icon for the existing network wait in Task.
+      const hasUploadCompletion = () =>
+        hasScottyCompletion() ||
+        ((!taskFileBatch || !useStrictScottyWait) &&
+          Boolean(document.querySelector?.(
+            "uploader-file-preview .gem-attachment-icon, .file-preview-container .gem-attachment-icon",
+          )));
+
       if (isLiveGeminiHost) {
-        const useStrictScottyWait = Boolean(
-          document.readyState &&
-            hasMainHook &&
-            typeof performance?.getEntriesByType === "function",
-        );
         const scottyWaitOk = useStrictScottyWait
           ? Boolean(
               await waitForUi(
-                () =>
-                  !isUploadStillInProgress() &&
-                  countCompletedScottyUploads() >= initialScottyUploads + preparedFiles.length,
+                () => !isUploadStillInProgress() && hasScottyCompletion(),
                 18000,
               ),
             )
           : false;
         if (!scottyWaitOk) {
           await waitForUi(
-            () =>
-              !isUploadStillInProgress() &&
-              (countCompletedScottyUploads() >= initialScottyUploads + preparedFiles.length ||
-                Boolean(
-                  document.querySelector?.(
-                    "uploader-file-preview .gem-attachment-icon, .file-preview-container .gem-attachment-icon",
-                  ),
-                )),
+            () => !isUploadStillInProgress() && hasUploadCompletion(),
             useStrictScottyWait ? 4000 : 20000,
           );
         }
@@ -3988,6 +3988,13 @@
         nudgeHiddenTimeline();
         if (!isUploadStillInProgress()) {
           if (isLiveGeminiHost) await unthrottledSleep(150);
+          if (taskFileBatch) {
+            if (hasNonImageUploadError()) throw new Error("UPLOAD_FAILED: Gemini reported a file upload failure.");
+            if (isUploadStillInProgress()) continue;
+            if (!hasUploadCompletion()) {
+              throw new Error("UPLOAD_NOT_READY: Task attachment completion was not observed.");
+            }
+          }
           if (imageBatch && (!arePreviewsConfirmed() || isUploadStillInProgress() || hasUploadError())) {
             throw new Error("Image previews changed or upload failed before submission; refusing to submit.");
           }
@@ -4386,6 +4393,7 @@
     // editor or click again after an uncertain submission.
     const ready = () => !hasSubmitted() && composerMatchesExpected() && isCandidateSendButton(sendBtn);
     let dispatchAttempted = false;
+    let clickDispatched = false;
     if (isLiveGeminiHost && typeof PointerEvent === "function" && typeof MouseEvent === "function") {
       const box = sendBtn.getBoundingClientRect();
       const init = { bubbles: true, cancelable: true, composed: true, view: window,
@@ -4406,6 +4414,7 @@
     }
     if (ready()) {
       dispatchAttempted = true;
+      clickDispatched = true;
       sendBtn.click();
     }
     nudgeHiddenTimeline();
@@ -4445,6 +4454,10 @@
           prevResponseCount: beforeProbe.responseCount,
           prevLastResponseHtmlLength: beforeProbe.lastHtmlLength,
           submissionUnconfirmed: true,
+          submissionObservation: {
+            dispatch: enterFallbackFired ? "enter" : clickDispatched ? "click" : "pointer",
+            streamTimingDelta: countStreamGenerateRequests() - initialStreamRequests,
+          },
         };
       }
       if (!submitted && readComposer().length > 0) {

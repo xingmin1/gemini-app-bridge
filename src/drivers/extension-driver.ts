@@ -483,7 +483,9 @@ export class ExtensionDriver implements GeminiDriver {
         prevUserCount: res.prevUserCount ?? 0,
         prevResponseCount: res.prevResponseCount ?? 0,
         prevLastResponseHtmlLength: res.prevLastResponseHtmlLength ?? 0,
-        ...(res.submissionUnconfirmed === true ? { submissionUnconfirmed: true } : {}),
+        ...(res.submissionUnconfirmed === true
+          ? { submissionUnconfirmed: true, submissionObservation: res.submissionObservation }
+          : {}),
         ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
       };
     });

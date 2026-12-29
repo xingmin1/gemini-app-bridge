@@ -3353,10 +3353,16 @@ export class JobManager {
         job.submitted = true;
 
         if (submitRes.submissionUnconfirmed) {
+          const observed = submitRes.submissionObservation;
+          const detail = observed &&
+            (observed.dispatch === "pointer" || observed.dispatch === "click" || observed.dispatch === "enter") &&
+            Number.isSafeInteger(observed.streamTimingDelta)
+            ? ` [dispatch=${observed.dispatch}, streamTimingDelta=${observed.streamTimingDelta}]`
+            : "";
           return {
             ok: true,
             handedOffToAsync: true,
-            note: "SUBMISSION_UNCONFIRMED: Task send was attempted without confirmation. Poll the same job; do not resend.",
+            note: "SUBMISSION_UNCONFIRMED: Task send was attempted without confirmation. Poll the same job; do not resend." + detail,
             job: this.formatSnapshot(job),
           };
         }

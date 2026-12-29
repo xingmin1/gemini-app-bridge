@@ -31,6 +31,7 @@ export interface SubmitPromptResult {
   prevResponseCount: number;
   prevLastResponseHtmlLength: number;
   submissionUnconfirmed?: true;
+  submissionObservation?: { dispatch: "pointer" | "click" | "enter"; streamTimingDelta: number };
   gateSnapshot?: SessionSnapshot;
 }
 
