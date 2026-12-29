@@ -30,6 +30,7 @@ export interface SubmitPromptResult {
   prevUserCount: number;
   prevResponseCount: number;
   prevLastResponseHtmlLength: number;
+  submissionUnconfirmed?: true;
   gateSnapshot?: SessionSnapshot;
 }
 
@@ -250,7 +251,7 @@ export interface GeminiDriver {
   }>;
 
   uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }>;
-  submitPrompt(prompt: string): Promise<SubmitPromptResult>;
+  submitPrompt(prompt: string, mode?: GeminiChatMode): Promise<SubmitPromptResult>;
   confirmResearchPlan(): Promise<{ confirmed: boolean; gateSnapshot?: SessionSnapshot }>;
   stopGeneration(): Promise<{ stopped: boolean; gateSnapshot?: SessionSnapshot }>;
 

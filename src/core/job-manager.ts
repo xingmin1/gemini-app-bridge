@@ -3264,8 +3264,12 @@ export class JobManager {
             : askOpts.prompt;
         let submitRes: Awaited<ReturnType<GeminiDriver["submitPrompt"]>>;
         try {
-          submitRes = await this.driver.submitPrompt(domPrompt);
+          submitRes = chatMode === "task"
+            ? await this.driver.submitPrompt(domPrompt, "task")
+            : await this.driver.submitPrompt(domPrompt);
         } catch (submitErr) {
+          // A legacy Task error cannot prove that the first send was not accepted.
+          if (chatMode === "task") throw submitErr;
           const submitMsg = errorMessage(submitErr);
           const isConfirmedNoSubmit =
             /Gemini composer did not submit the prompt in the background tab/i.test(submitMsg);
@@ -3320,7 +3324,6 @@ export class JobManager {
           const resetRes = await this.driver.startNewChat({
             temporary: false,
             authUser: opts.authUser,
-            ...(chatMode === "task" ? { mode: "task" } : {}),
           });
           if (resetRes.gateSnapshot) {
             releasePreSubmit();
@@ -3348,6 +3351,15 @@ export class JobManager {
         job.updatedAt = job.submittedAt;
         job.lastClientActivityAt = job.submittedAt;
         job.submitted = true;
+
+        if (submitRes.submissionUnconfirmed) {
+          return {
+            ok: true,
+            handedOffToAsync: true,
+            note: "SUBMISSION_UNCONFIRMED: Task send was attempted without confirmation. Poll the same job; do not resend.",
+            job: this.formatSnapshot(job),
+          };
+        }
 
         const postSubmitSession = await this.driver
           .inspectSession({ ensureOpen: false })

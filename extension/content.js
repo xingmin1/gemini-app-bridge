@@ -4072,7 +4072,7 @@
     });
   }
 
-  async function submitPrompt(prompt) {
+  async function submitPrompt(prompt, mode) {
     const gate = inspectSession();
     if (
       gate.status === "needs_login" ||
@@ -4418,6 +4418,7 @@
         submitted = Boolean(await waitForUi(hasSubmitted, 4500));
         if (
           !submitted &&
+          (mode !== "task" || !dispatchAttempted) &&
           composerMatchesExpected() &&
           (window.location?.href || "") === beforeHref &&
           countStreamGenerateRequests() === initialStreamRequests &&
@@ -4436,6 +4437,15 @@
         }
       } else {
         submitted = Boolean(await waitForUi(hasSubmitted, 18000));
+      }
+      if (!submitted && mode === "task" && (dispatchAttempted || enterFallbackFired)) {
+        // Resource timing does not establish that a request was never accepted.
+        return {
+          prevUserCount: beforeProbe.userCount,
+          prevResponseCount: beforeProbe.responseCount,
+          prevLastResponseHtmlLength: beforeProbe.lastHtmlLength,
+          submissionUnconfirmed: true,
+        };
       }
       if (!submitted && readComposer().length > 0) {
         const streamDelta = countStreamGenerateRequests() - initialStreamRequests;
@@ -4598,7 +4608,7 @@
         }
         case "submit_prompt":
           try {
-            return await submitPrompt(message.prompt || "");
+            return await submitPrompt(message.prompt || "", message.mode);
           } finally {
             if (
               message.__claimManagedTab ||

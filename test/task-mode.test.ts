@@ -10,6 +10,7 @@ import { CleanupQueue } from "../src/core/cleanup-queue.js";
 import { JobManager, detectDeepResearchPlanText } from "../src/core/job-manager.js";
 import { SessionStore } from "../src/core/session-store.js";
 import type { GeminiDriver } from "../src/drivers/types.js";
+import { ExtensionDriver } from "../src/drivers/extension-driver.js";
 import { registerAskTools } from "../src/tools/ask.js";
 import type { SessionSnapshot, StreamProbe } from "../src/types.js";
 
@@ -201,6 +202,7 @@ async function createContentHarness(opts: {
     done({ ok: false, error: "unhandled_message" });
   });
 
+  let onMessage!: (msg: unknown, sender: unknown, reply: (res: unknown) => void) => boolean;
   const context = vm.createContext({
     document: {
       body,
@@ -223,7 +225,7 @@ async function createContentHarness(opts: {
       dispatchEvent: vi.fn(),
       getComputedStyle: (el: MockElement) => el.computedStyle || { display: "block", visibility: "visible", opacity: "1" },
     },
-    chrome: { runtime: { sendMessage } },
+    chrome: { runtime: { sendMessage, onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } } } },
     Date: { now: () => nowMs },
     performance: {
       now: () => nowMs,
@@ -283,6 +285,9 @@ async function createContentHarness(opts: {
     advanceTime: (ms: number) => {
       nowMs += ms;
     },
+    receive: (msg: unknown) => new Promise<unknown>((resolve) => {
+      expect(onMessage(JSON.parse(JSON.stringify(msg)), {}, (res) => resolve(JSON.parse(JSON.stringify(res))))).toBe(true);
+    }),
     dispatch: context.window.__geminiMcpContentApi.dispatchAction as (
       msg: Record<string, unknown>,
     ) => Promise<any>,
@@ -1924,6 +1929,7 @@ it("waits for transitional send-button replacement to stabilize on cold backgrou
   const res = await h.dispatch({
     action: "submit_prompt",
     __claimManagedTab: true,
+    mode: "task",
     prompt: "Cold tab task prompt",
   });
 
@@ -2095,7 +2101,7 @@ it("invokes __gemini_mcp_press_enter once when click is swallowed with zero Stre
 // 15. Stage 8: JobManager single clean-tab recovery on confirmed zero-submit
 //     cold failure, and strict refusal on uncertain timeout or active turn
 // ---------------------------------------------------------------------------
-it("recovers once on confirmed zero-submission cold-tab failure in JobManager and refuses to retry uncertain timeouts or active turns", async () => {
+it("completes a confirmed Task once and never replays RPC timeouts or legacy stream=0", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-stage8-recovery-"));
   const uploadPath = path.join(dir, "brief.md");
   await writeFile(uploadPath, "hello brief", "utf8");
@@ -2116,7 +2122,7 @@ it("recovers once on confirmed zero-submission cold-tab failure in JobManager an
       conversationId: "recovered88",
     };
 
-    // (a) Confirmed zero-submission error -> single clean reload + re-prepare + submit succeeds
+    // (a) Confirmed Task -> one upload and one submit.
     let submitCalls = 0;
     let startNewCalls = 0;
     let setTaskCalls = 0;
@@ -2129,7 +2135,7 @@ it("recovers once on confirmed zero-submission cold-tab failure in JobManager an
         config: { appUrl: "https://gemini.google.com/app", quiescenceMs: 50, outputRoot: dir },
         isConnected: () => true,
         ensureReady: async () => {},
-        inspectSession: async () => (submitCalls >= 2 ? doneSession : readySession),
+        inspectSession: async () => (submitCalls > 0 ? doneSession : readySession),
         startNewChat: async () => {
           startNewCalls += 1;
           return { temporaryActive: false };
@@ -2159,11 +2165,6 @@ it("recovers once on confirmed zero-submission cold-tab failure in JobManager an
           }) as StreamProbe,
         submitPrompt: async () => {
           submitCalls += 1;
-          if (submitCalls === 1) {
-            throw new Error(
-              "Gemini composer did not submit the prompt in the background tab. No automatic replay. render=active [stream=0, enter=1, hook=1]",
-            );
-          }
           return { prevUserCount: 0, prevResponseCount: 0, prevLastResponseHtmlLength: 0 };
         },
         pollTurnState: async () => {
@@ -2207,17 +2208,17 @@ it("recovers once on confirmed zero-submission cold-tab failure in JobManager an
       });
       expect(res.ok).toBe(true);
       expect(res.job?.status).toBe("completed");
-      expect(submitCalls).toBe(2);
-      expect(startNewCalls).toBe(2);
-      expect(setTaskCalls).toBe(2);
-      expect(uploadCalls).toBe(2);
+      expect(submitCalls).toBe(1);
+      expect(startNewCalls).toBe(1);
+      expect(setTaskCalls).toBe(1);
+      expect(uploadCalls).toBe(1);
     } finally {
       clockSpy.mockRestore();
       manager.dispose();
     }
 
-    // (b) Uncertain RPC timeout OR post-fail probe showing userCount > 0 -> MUST NOT retry
-    for (const scenario of ["rpc_timeout", "turn_already_present"] as const) {
+    // (b) An RPC timeout or a legacy zero timing entry provides no safe basis to retry.
+    for (const scenario of ["rpc_timeout", "legacy_stream_0"] as const) {
       let calls = 0;
       const mgr = new JobManager(
         {
@@ -2231,7 +2232,7 @@ it("recovers once on confirmed zero-submission cold-tab failure in JobManager an
           uploadFiles: async () => ({}),
           probeStream: async () =>
             ({
-              userCount: scenario === "turn_already_present" ? 1 : 0,
+              userCount: 0,
               responseCount: 0,
               stopVisible: false,
               busyVisible: false,
@@ -2248,7 +2249,7 @@ it("recovers once on confirmed zero-submission cold-tab failure in JobManager an
             throw new Error(
               scenario === "rpc_timeout"
                 ? 'Extension RPC "submit_prompt" timed out after 30000ms.'
-                : "Gemini composer did not submit the prompt in the background tab. No automatic replay. render=active",
+                : "Gemini composer did not submit the prompt in the background tab. No automatic replay. render=active [stream=0, enter=1, hook=1, dispatched=1]",
             );
           },
         } as unknown as GeminiDriver,
@@ -5168,4 +5169,92 @@ it("a selected Task with no model button throws the logged error before opening 
     "Model switcher button was not found on the current Gemini page."
   );
   expect(editor.value).toBe("");
+});
+
+it("keeps an unconfirmed Task from the content listener through the driver pollable under one ID", async () => {
+  const events: string[] = [];
+  const h = await createContentHarness({
+    url: "https://gemini.google.com/app",
+    getResourceEntries: () => [],
+    onDocumentDispatchEvent: (evt) => events.push(evt.type),
+  });
+  h.docEl.setAttribute("data-gemini-mcp-hook-ready", "1");
+  const area = new MockElement(["input-area-v2"], "", {}, h.body, "INPUT-AREA-V2");
+  const mode = new MockElement(["chat-spark-toggle", "gem-segmented-button"], "", {}, area);
+  new MockElement(["chat-spark-toggle button", "gem-segmented-button button", "button"], "Task", { "aria-pressed": "true" }, mode, "BUTTON");
+  const composer = new MockElement(['rich-textarea div.ql-editor[contenteditable="true"]'], "", {}, area, "DIV");
+  composer.dispatchEvent.mockImplementation((evt: any) => {
+    if (evt.type !== "paste") return true;
+    composer.textContent = evt.clipboardData.getData("text/plain");
+    return false;
+  });
+  const host = new MockElement(["gem-icon-button.send-button", "gem-icon-button.send-button.submit"], "", { class: "send-button submit" }, area, "GEM-ICON-BUTTON");
+  const button = new MockElement(['gem-icon-button.send-button.submit button:not([disabled]):not([aria-disabled="true"])', "button"], "Send", { "aria-label": "Send message" }, host, "BUTTON");
+  const prompts: unknown[] = [];
+  const bg = createBackgroundHarness(await readFile("extension/background.js", "utf8"), {
+    fetchImpl: async () => { throw new Error("Unexpected external request"); },
+    onTabMessage: async (_tab, msg) => {
+      if (msg.action === "submit_prompt") prompts.push(msg.mode);
+      return h.receive(msg);
+    },
+  });
+  const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-unconfirmed-"));
+  const upload = path.join(dir, "brief.md");
+  await writeFile(upload, "Synthetic attachment");
+  const cfg = { appUrl: "https://gemini.google.com/app", quiescenceMs: 50, outputRoot: dir };
+  const extension = new ExtensionDriver(cfg as any, {} as any, {
+    callRpc: async (method: string, params: object) => JSON.parse(JSON.stringify(
+      await bg.context.handleRpcMethod(method, JSON.parse(JSON.stringify(params))),
+    )),
+  } as any);
+  const ready: SessionSnapshot = {
+    status: "ready", url: cfg.appUrl, conversationId: null, title: null,
+    currentModel: "Helium", chatMode: "task", connectionMode: "extension",
+  };
+  const started = vi.fn(async () => ({ temporaryActive: false }));
+  const uploaded = vi.fn(async () => ({}));
+  const emptyProbe: StreamProbe = {
+    userCount: 0, responseCount: 0, stopVisible: false, busyVisible: false, actionBarVisible: false,
+    researchPlanVisible: false, lastHtmlLength: 0, lastHtmlHash: "", lastHtmlNonEmpty: false,
+    bannerText: null, quotaLimited: false,
+  };
+  let late = false;
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const manager = new JobManager({
+    connectionMode: "extension",
+    config: cfg,
+    isConnected: () => true,
+    ensureReady: async () => {},
+    inspectSession: async () => ready,
+    startNewChat: started,
+    setChatMode: async () => ({ mode: "task", verified: true }),
+    selectModel: async () => ({ selectedModel: "Helium" }),
+    uploadFiles: uploaded,
+    submitPrompt: extension.submitPrompt.bind(extension),
+    pollTurnState: async () => late ? {
+      session: { ...ready, url: cfg.appUrl + "/late_synthetic", conversationId: "late_synthetic" },
+      probe: { ...emptyProbe, userCount: 1, responseCount: 1, actionBarVisible: true, taskGoalStatus: "Task completed", lastHtmlLength: 23, lastHtmlHash: "late", lastHtmlNonEmpty: true, quietElapsedMs: 15_000 },
+    } : { session: ready, probe: emptyProbe },
+    extractRawTurn: async () => ({ cleanedHtml: "<p>Late reply</p>", plainText: "Late reply", codeBlocks: [] }),
+  } as unknown as GeminiDriver, new SessionStore(path.join(dir, "sessions.json")));
+  try {
+    const asked = await manager.submitAsk({ prompt: "Synthetic Task", mode: "task", model: "Helium", files: [upload], keepInHistory: true });
+    expect(asked).toMatchObject({ ok: true, handedOffToAsync: true, note: expect.stringContaining("SUBMISSION_UNCONFIRMED"), job: { status: "running" } });
+    const id = asked.job!.jobId;
+    expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({ jobId: id, status: "running" });
+    late = true;
+    expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({ jobId: id, status: "running" });
+    now += 5_000;
+    expect(await manager.pollJob(id, { waitMs: 0 })).toMatchObject({ jobId: id, status: "completed", response: { markdown: "Late reply" } });
+    expect(started).toHaveBeenCalledTimes(1);
+    expect(uploaded).toHaveBeenCalledTimes(1);
+    expect(prompts).toEqual(["task"]);
+    expect(button.click).toHaveBeenCalledTimes(1);
+    expect(events).not.toContain("__gemini_mcp_press_enter");
+  } finally {
+    clock.mockRestore();
+    manager.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
