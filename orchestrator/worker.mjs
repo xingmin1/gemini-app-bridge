@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 
 export const ROOT = join(homedir(), '.gemini', 'orchestrator');
 export const BRIDGE = resolve(process.env.GEMINI_BRIDGE_DIST ||
-  join(homedir(), '.gemini', 'mcp-servers', 'gemini-app-mcp', 'dist', 'index.js'));
+  join(import.meta.dirname, '..', 'dist', 'index.js'));
 
 export function validateProfile(p) {
   if (typeof p?.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(p.id))

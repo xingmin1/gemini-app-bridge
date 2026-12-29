@@ -8,7 +8,7 @@
 
 | `gemId`（slug） | 推荐 `model` | 适用场景与配合规范 |
 | :--- | :--- | :--- |
-| `agy-local-architect` | `Neon` | 配合 `cli_windows.py pack-context` 吞下目录树与关键源码，做 1M 上下文根因诊断与手术式补丁起草 |
+| `agy-local-architect` | `Neon` | 配合 `gemini-bridge ask --file <dir|path>` 传入目录或关键源码（自动触发 `redact-check` 脱敏检查），做 1M 上下文根因诊断与补丁起草 |
 | `agy-log-compactor` | `Hydrogen` | 吞下海量单测失败日志、编译堆栈或长文档，压缩成 ≤40 行结构化故障坐标简报 |
 | `agy-memory-distiller` | `Neon` | 工作区记忆大总结（去重合并 `复现: Nx`、`MEMORY.md <= 80` 行、提出归档建议） |
 | `agy-evidence-scout` | `Neon` | 外网一手源深水考据（配合 `includeSources: true`，优先英文一手文档/GitHub/arXiv/HN） |

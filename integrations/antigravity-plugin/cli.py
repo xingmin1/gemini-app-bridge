@@ -83,9 +83,16 @@ def _resolve_repo_dir() -> Path:
 APP_DATA_DIR = _resolve_app_data_dir()
 REPO_DIR = _resolve_repo_dir()
 DIST_INDEX = REPO_DIR / "dist" / "index.js"
-EXT_DIR = REPO_DIR / "extension"
+_env_ext = os.environ.get("GEMINI_EXTENSION_DIR", "").strip()
+if _env_ext:
+    EXT_DIR = Path(_env_ext).expanduser().resolve()
+elif str(REPO_DIR).startswith("/nix/store/"):
+    EXT_DIR = (APP_DATA_DIR.parent / "gemini-app-bridge" / "extension").resolve()
+else:
+    EXT_DIR = REPO_DIR / "extension"
 EXT_LOCAL_CFG = EXT_DIR / "local-config.json"
-BRIDGE_CFG = POOL_HOME / "bridge-pro-1" / "bridge.json" if POOL_MODE else APP_DATA_DIR / "bridge.json"
+_env_cfg = os.environ.get("GEMINI_BRIDGE_CONFIG_PATH", "").strip()
+BRIDGE_CFG = Path(_env_cfg).expanduser().resolve() if _env_cfg else (POOL_HOME / "bridge-pro-1" / "bridge.json" if POOL_MODE else APP_DATA_DIR / "bridge.json")
 GEMS_CATALOG = PLUGIN_DIR / "gems" / "agy-gems.json"
 GEMS_LOCK_FILE = APP_DATA_DIR / "agy-gems-lock.json"
 PYTHONW_EXE = Path(sys.executable).with_name("pythonw.exe") if IS_WINDOWS else Path(sys.executable)

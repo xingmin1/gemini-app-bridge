@@ -16,9 +16,10 @@ export async function redact(prompt,dir){
  const tmp=join(dir,'scan-'+hash(prompt)+'.txt');
  writeFileSync(tmp,prompt,{flag:'wx',mode:0o600});
  try{
-  const installed=join(homedir(),'.gemini','config','plugins','gemini-app','cli.py');
-  const script=existsSync(installed)?installed:join(import.meta.dirname,'..','integrations','antigravity-plugin','cli.py');
-  const {stdout}=await promisify(execFile)('python',[script,'redact-check',tmp],{windowsHide:true,timeout:30000});
+  const envCli=process.env.GEMINI_BRIDGE_CLI_PY;
+  const bundledCli=join(import.meta.dirname,'..','integrations','antigravity-plugin','cli.py');
+  const script=envCli&&existsSync(envCli)?envCli:bundledCli;
+  const {stdout}=await promisify(execFile)(process.env.GEMINI_PYTHON_EXE||'python',[script,'redact-check',tmp],{windowsHide:true,timeout:30000});
   const r=JSON.parse(stdout);if(!r.ok||r.checkedFiles!==1)throw Error();
  }catch{throw Error('redact-check rejected or unavailable')}
  finally{unlinkSync(tmp)}
