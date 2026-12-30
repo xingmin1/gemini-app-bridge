@@ -30,6 +30,7 @@ export interface SubmitPromptResult {
   prevUserCount: number;
   prevResponseCount: number;
   prevLastResponseHtmlLength: number;
+  composerUrl?: string;
   submissionUnconfirmed?: true;
   submissionObservation?: { dispatch: "pointer" | "click" | "enter"; streamTimingDelta: number };
   foregroundEvidence?: string;

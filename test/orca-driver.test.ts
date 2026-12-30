@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { OrcaDriver, type OrcaCommand } from "../src/drivers/orca-driver.js";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { JobManager } from "../src/core/job-manager.js";
+import { SessionStore } from "../src/core/session-store.js";
 
 const url = "https://gemini.google.com/app";
 const pageId = "owned-orca-test";
@@ -64,7 +68,7 @@ describe("Orca backend", () => {
     expect(command.mock.calls[0][0]).toEqual(["tab", "create", "--worktree", "folder:test", "--url", url, "--profile", "profile-test"]);
     await driver.prepareTaskDraft("sensitive prompt");
     expect((await driver.inspectSession()).chatMode).toBe("task");
-    expect(await driver.submitPrompt("sensitive prompt", "task")).toEqual(before);
+    expect(await driver.submitPrompt("sensitive prompt", "task")).toEqual({ ...before, composerUrl: url });
     expect(command.mock.calls.filter(([args]) => args[0] === "mouse")).toHaveLength(1);
     await driver.shutdown();
     expect(command.mock.calls.at(-1)?.[0]).toEqual(["tab", "close", "--page", pageId]);
@@ -80,7 +84,7 @@ describe("Orca backend", () => {
   it("reports an attempted send as unknown after a lost acknowledgement", async () => {
     const { command, driver } = fixture({ lostClick: true });
     await driver.ensureReady();
-    expect(await driver.submitPrompt("sensitive prompt", "task")).toEqual({ ...before, submissionUnconfirmed: true });
+    expect(await driver.submitPrompt("sensitive prompt", "task")).toEqual({ ...before, composerUrl: url, submissionUnconfirmed: true });
     expect(command.mock.calls.filter(([args]) => args[0] === "mouse")).toHaveLength(1);
   });
 
@@ -118,4 +122,95 @@ describe("Orca backend", () => {
     const target = calls[0][0][calls[0][0].indexOf("--files") + 1];
     await expect(fs.stat(target)).rejects.toMatchObject({ code: "ENOENT" });
   });
+});
+
+it.each([
+  { name: "new Task", target: null, resolved: "fixture-new-task", baseline: 0 },
+  { name: "existing Task", target: "fixture-target-task", resolved: "fixture-target-task", baseline: 1 },
+])("binds $name before reporting an unconfirmed send and selects only the next reply", async ({ target, resolved, baseline }) => {
+  const previous = "fixture-previous-task";
+  let pageUrl = `${url}/${previous}`;
+  let responded = false;
+  let clicks = 0;
+  const peek = () => ({
+    status: responded ? "generating" : "ready",
+    url: pageUrl,
+    conversationId: pageUrl === url ? null : pageUrl.split("/").at(-1),
+    title: pageUrl === `${url}/${previous}` ? "Previous card" : null,
+    currentModel: "Helium",
+    chatMode: "task",
+  });
+  const probe = () => ({
+    userCount: baseline + Number(responded),
+    responseCount: baseline + Number(responded),
+    lastHtmlLength: (baseline + Number(responded)) * 10,
+    lastHtmlHash: responded ? "next-response" : "initial",
+    lastHtmlNonEmpty: baseline > 0 || responded,
+    stopVisible: responded,
+    busyVisible: responded,
+  });
+  const extract = vi.fn(() => ({ cleanedHtml: "<p>Fresh reply</p>", plainText: "Fresh reply" }));
+  const command: OrcaCommand = async (args) => {
+    if (args[0] === "tab" && args[1] === "create") return { browserPageId: pageId };
+    if (args[0] === "tab" && args[1] === "show") return { tab: { browserPageId: pageId, url: pageUrl } };
+    expect(args).toContain(pageId);
+    if (args[0] === "tab" && args[1] === "close") return { closed: true };
+    expect(args[args.indexOf("--expect-url") + 1]).toBe(pageUrl);
+    if (args[0] === "goto") {
+      pageUrl = args[args.indexOf("--url") + 1];
+      return {};
+    }
+    if (args[0] === "fill") return {};
+    if (args[0] === "mouse") { clicks++; return {}; }
+    const expr = args[args.indexOf("--expression") + 1];
+    const action = expr.match(/"action":"([^"]+)"/)?.[1];
+    const value = {
+      inspect_session: () => peek(),
+      start_new_chat: () => ({ temporaryActive: false }),
+      wait_for_conversation_ready: () => ({ ready: true }),
+      orca_mark_composer: () => "[data-test-composer]",
+      set_chat_mode: () => ({ mode: "task", verified: true }),
+      select_model: () => ({ previousModel: null, selectedModel: "Helium" }),
+      orca_prepare_send: () => ({
+        x: 1, y: 2,
+        before: { prevUserCount: baseline, prevResponseCount: baseline, prevLastResponseHtmlLength: 10 * baseline },
+      }),
+      probe_stream: probe,
+      poll_turn_state: () => ({ session: peek(), probe: probe() }),
+      extract_raw_turn: extract,
+    }[action ?? ""]?.();
+    if (!value) throw new Error(`Unexpected fixture action ${action}`);
+    return { result: JSON.stringify({ value: { loaded: true, value: { value } } }) };
+  };
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "orca-bind-test-"));
+  const driver = new OrcaDriver(loadConfig(["--orca-worktree", "folder:test"], {}), command);
+  const jobs = new JobManager(driver, new SessionStore(path.join(dir, "sessions.json")));
+  try {
+    const ask = await jobs.submitAsk({
+      prompt: "Fresh fixture prompt", model: "Helium", mode: "task", keepInHistory: true,
+      ...(target ? { conversationId: target } : { newChat: true }),
+    });
+    expect(ask).toMatchObject({
+      handedOffToAsync: true,
+      note: expect.stringContaining("SUBMISSION_UNCONFIRMED"),
+      job: {
+        conversationId: target, turnIndex: null,
+        session: { conversationId: target, url: target ? `${url}/${target}` : url, title: null },
+      },
+    });
+    const jobId = ask.job!.jobId;
+    const unchanged = await jobs.pollJob(jobId, { waitMs: 0 });
+    expect(unchanged).toMatchObject({ jobId, conversationId: target, turnIndex: null });
+    expect(extract).not.toHaveBeenCalled();
+
+    pageUrl = `${url}/${resolved}`;
+    responded = true;
+    const next = await jobs.pollJob(jobId, { waitMs: 0 });
+    expect(next).toMatchObject({ jobId, conversationId: resolved, turnIndex: baseline });
+    expect(clicks).toBe(1);
+  } finally {
+    jobs.dispose();
+    await driver.shutdown();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

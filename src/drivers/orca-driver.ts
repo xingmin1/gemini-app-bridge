@@ -313,18 +313,19 @@ export class OrcaDriver implements GeminiDriver {
       if (mode !== "task") await this.fill(page, prompt);
       const { x, y, before }: { x: number; y: number; before: SubmitPromptResult } =
         await this.content(page, "orca_prepare_send", { mode, digest: digest(prompt) });
+      const baseline = { ...before, composerUrl: page.url };
       try {
         await this.pageCommand(page, ["mouse", "click", "--x", String(x), "--y", String(y)]);
         const probe = await this.content<StreamProbe>(await this.readPage(), "probe_stream");
         if (probe.userCount > before.prevUserCount || probe.responseCount > before.prevResponseCount || probe.stopVisible) {
-          return before;
+          return baseline;
         }
       } catch {
         // A CLI error after dispatch cannot rule out browser acceptance. The
         // existing JobManager lease keeps this page available under the same ID.
-        return { ...before, submissionUnconfirmed: true };
+        return { ...baseline, submissionUnconfirmed: true };
       }
-      return { ...before, submissionUnconfirmed: true };
+      return { ...baseline, submissionUnconfirmed: true };
     });
   }
 

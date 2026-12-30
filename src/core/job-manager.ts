@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { AsyncMutex } from "./primitives.js";
+import { AsyncMutex, extractConversationIdFromUrl } from "./primitives.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import {
   CleanupQueue,
@@ -3367,6 +3367,17 @@ export class JobManager {
         job.updatedAt = job.submittedAt;
         job.lastClientActivityAt = job.submittedAt;
         job.submitted = true;
+
+        // The readiness snapshot can predate new-chat or conversation selection.
+        // Use the same owned composer route that was checked before the click.
+        if (submitRes.composerUrl && submitRes.composerUrl !== job.session.url) {
+          job.session = {
+            ...job.session,
+            url: submitRes.composerUrl,
+            conversationId: extractConversationIdFromUrl(submitRes.composerUrl),
+            title: null,
+          };
+        }
 
         const foregroundEvidence = submitRes.foregroundEvidence;
         const foregroundNote = foregroundTask && typeof foregroundEvidence === "string" &&
