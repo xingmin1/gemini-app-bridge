@@ -3394,6 +3394,7 @@ async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs,
 async function batchExecute(authSlot, rpcs, fastOnly = false) {
   const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
   const rpcIds = Array.from(new Set(rpcs.map((r) => r.rpcid))).join(",");
+  const strictList = fastOnly && rpcIds === "MaZiqc";
   let preloadedTokens = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     const tokens = preloadedTokens ??
@@ -3427,7 +3428,12 @@ async function batchExecute(authSlot, rpcs, fastOnly = false) {
       if (isAuthRejectionResponse(res)) {
         authRejected = true;
       } else {
-        text = await res.text();
+        try {
+          text = await res.text();
+        } catch (err) {
+          if (!strictList) throw err;
+          throw new Error("FAST_LIST_CONVERSATIONS_FAILED: RPC response body could not be read.");
+        }
       }
     } finally {
       if (timer) clearTimeout(timer);
@@ -3454,18 +3460,19 @@ async function batchExecute(authSlot, rpcs, fastOnly = false) {
       continue;
     }
     if (!res.ok) {
-      const snippet = text.replace(/\s+/g, " ").trim().slice(0, 180);
+      const snippet = strictList ? "" : text.replace(/\s+/g, " ").trim().slice(0, 180);
       throw new Error(`batchexecute(${rpcIds}) returned HTTP ${res.status}${snippet ? `: ${snippet}` : "."}`);
     }
     const parts = [];
     let sessionRejectedCode7 = false;
     for (const rawLine of text.split("\n")) {
       const line = rawLine.trim();
-      if (!line.startsWith("[[")) continue;
+      if (!line.startsWith("[[") && !(strictList && line.startsWith("["))) continue;
       let rows;
       try {
         rows = JSON.parse(line);
       } catch {
+        if (strictList) parts.push({ error: true, frameKind: "malformed_outer" });
         continue;
       }
       if (!Array.isArray(rows)) continue;
@@ -3477,6 +3484,7 @@ async function batchExecute(authSlot, rpcs, fastOnly = false) {
             rpcid: rpcs.some((rpc) => rpc.rpcid === row[1]) ? row[1] : undefined,
             identifier: rpcs.some((rpc) => rpc.identifier === identifier) ? identifier : undefined,
             error: JSON.stringify(row),
+            ...(strictList ? { frameKind: "er" } : {}),
           });
           continue;
         }
@@ -3486,17 +3494,30 @@ async function batchExecute(authSlot, rpcs, fastOnly = false) {
           break;
         }
         if (Array.isArray(row[5]) && row[5].length > 0) {
-          parts.push({ rpcid: row[1], identifier, error: JSON.stringify(row[5]), errorCode: row[5][0] });
+          parts.push({ rpcid: row[1], identifier, error: JSON.stringify(row[5]), errorCode: row[5][0],
+            ...(strictList ? { frameKind: "wrb.fr" } : {}) });
           continue;
         }
-        if (row[2] !== null && typeof row[2] !== "string") continue;
+        if (row[2] !== null && typeof row[2] !== "string") {
+          if (strictList && row[1] === "MaZiqc") {
+            parts.push({ rpcid: row[1], identifier, error: true, frameKind: "malformed_inner" });
+          }
+          continue;
+        }
         try {
-          parts.push({ rpcid: row[1], identifier, body: row[2] === null ? null : JSON.parse(row[2]) });
+          parts.push({ rpcid: row[1], identifier, body: row[2] === null ? null : JSON.parse(row[2]),
+            ...(strictList ? { frameKind: "wrb.fr" } : {}) });
         } catch {
-          // ignore malformed inner JSON
+          if (strictList && row[1] === "MaZiqc") {
+            parts.push({ rpcid: row[1], identifier, error: true, frameKind: "malformed_inner" });
+          }
         }
       }
       if (sessionRejectedCode7) break;
+    }
+    // A length marker at EOF has no payload.
+    if (strictList && /(?:^|\n)[0-9]+$/.test(text.trimEnd())) {
+      parts.push({ error: true, frameKind: "missing_payload" });
     }
     if (sessionRejectedCode7) {
       invalidateAppTokenCache(authSlot);
@@ -4698,11 +4719,34 @@ async function fastListConversations(params = {}) {
     { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, null, buildListFilter(1)]), identifier: "pinned" },
     { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, null, buildListFilter(0)]), identifier: "recent" },
   ], fastOnly);
-  const validPage = (p) => p.rpcid === "MaZiqc" && !p.error && Array.isArray(p.body) &&
-    Array.isArray(p.body[2]);
-  if (fastOnly && (firstParts.some((p) => p.error) ||
-      !["pinned", "recent"].every((id) => firstParts.some((p) => p.identifier === id && validPage(p))))) {
-    throw new Error("FAST_LIST_CONVERSATIONS_FAILED: Incomplete or rejected pinned/recent RPC response.");
+  const validFrame = (p) => p.rpcid === "MaZiqc" && p.frameKind === "wrb.fr" && !p.error && Array.isArray(p.body);
+  const validPage = (p) => validFrame(p) && Array.isArray(p.body[2]);
+  const shape = (value) => Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
+  const describeFrames = (parts, expected) => JSON.stringify({
+    frameCount: parts.length,
+    frames: parts.map((p) => ({
+      marker: expected.includes(p.identifier) ? p.identifier : p.identifier == null ? "missing" : "other",
+      frameKind: p.frameKind,
+      isErrorFrame: Boolean(p.error),
+      rpcErrCode: Number.isSafeInteger(p.errorCode) ? p.errorCode : null,
+      bodyType: shape(p.body),
+      bodyLen: Array.isArray(p.body) ? p.body.length : null,
+      body2Type: shape(Array.isArray(p.body) ? p.body[2] : undefined),
+      body2Len: Array.isArray(p.body?.[2]) ? p.body[2].length : null,
+    })),
+  });
+  if (fastOnly) {
+    const listFrames = firstParts.filter((p) => p.rpcid === "MaZiqc");
+    const pinnedPage = listFrames.find((p) => p.identifier === "pinned");
+    const recentPage = listFrames.find((p) => p.identifier === "recent");
+    // A complete first pinned frame can explicitly return an empty body. The
+    // recent frame must still carry its result array, and all later pages are strict.
+    if (firstParts.some((p) => p.error) || listFrames.length !== 2 ||
+        !pinnedPage || !(validPage(pinnedPage) || (validFrame(pinnedPage) && pinnedPage.body.length === 0)) ||
+        !recentPage || !validPage(recentPage)) {
+      throw new Error("FAST_LIST_CONVERSATIONS_FAILED: Incomplete or rejected pinned/recent RPC response. " +
+        describeFrames(firstParts, ["pinned", "recent"]));
+    }
   }
 
   let pinnedCursor = null;
@@ -4732,8 +4776,10 @@ async function fastListConversations(params = {}) {
         { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, cursor, buildListFilter(filterType)]), identifier },
       ], fastOnly);
       const part = parts.find((p) => p.rpcid === "MaZiqc" && !p.error);
-      if (fastOnly && (!part || !validPage(part) || parts.some((p) => p.error))) {
-        throw new Error("FAST_LIST_CONVERSATIONS_FAILED: Missing or rejected continuation RPC response.");
+      if (fastOnly && (!part || part.identifier !== identifier || !validPage(part) ||
+          parts.filter((p) => p.rpcid === "MaZiqc").length !== 1 || parts.some((p) => p.error))) {
+        throw new Error("FAST_LIST_CONVERSATIONS_FAILED: Missing or rejected continuation RPC response. " +
+          describeFrames(parts, [identifier]));
       }
       if (!part) break;
       const list = Array.isArray(part.body?.[2]) ? part.body[2] : [];

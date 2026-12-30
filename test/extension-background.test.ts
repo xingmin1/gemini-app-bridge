@@ -990,7 +990,11 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
   const source = await readFile("extension/background.js", "utf8");
   const noListener = { addListener: () => {} };
   const maZiqcPayloads: string[] = [];
-  let fault: "none" | "http" | "missing" | "bootstrap" | "truncated" | "truncated_page" | "empty" = "none";
+  type Fault = "none" | "http" | "missing" | "bootstrap" | "truncated" | "truncated_page" | "empty" |
+    "empty_pinned" | "reversed" | "missing_pinned" | "missing_recent" | "wrong_marker" | "error_frame" |
+    "bad_inner" | "truncated_outer" | "missing_payload" | "short_pinned" | "null_pinned" |
+    "object_pinned" | "read_null" | "truncated_transport" | "wrong_page_marker" | "http_body";
+  let fault: Fault = "none";
 
   const fetchMock = vi.fn(async (url: string, init?: { body?: string }) => {
     const body = typeof init?.body === "string" ? init.body : "";
@@ -1006,12 +1010,15 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
     if (fault === "http" && url.includes("batchexecute")) {
       return { ok: false, status: 401, type: "basic", text: async () => "" };
     }
+    if (fault === "http_body" && url.includes("rpcids=MaZiqc")) {
+      return { ok: false, status: 500, type: "basic", text: async () => "fixture_unreportable_raw_data" };
+    }
     if (fault === "missing" && url.includes("rpcids=MaZiqc")) {
       return { ok: true, status: 200, type: "basic", text: async () => "[]" };
     }
     if (url.includes("rpcids=hNvQHb")) {
       return { ok: true, status: 200, type: "basic", text: async () =>
-        JSON.stringify([["wrb.fr", "hNvQHb", JSON.stringify(fault === "truncated" ? [] : [[]]), null, null, null, "generic"]]) };
+        JSON.stringify([["wrb.fr", "hNvQHb", JSON.stringify(fault === "truncated" ? [] : fault === "read_null" ? [null] : [[]]), null, null, null, "generic"]]) };
     }
     if (url.includes("rpcids=MaZiqc")) {
       const decoded = decodeURIComponent(body);
@@ -1023,21 +1030,32 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
           status: 200,
           type: "basic",
           text: async () =>
-            `)]}'\n100\n${JSON.stringify([["wrb.fr", "MaZiqc", JSON.stringify(page2), null, null, null, "recent"]])}\n`,
+            `)]}'\n100\n${JSON.stringify([["wrb.fr", "MaZiqc", JSON.stringify(page2), null, null, null, fault === "wrong_page_marker" ? "pinned" : "recent"]])}\n`,
         };
       }
-      const pinnedBody = fault === "empty" ? [null, null, []] : [null, null, [["c_pin_1", "Pinned Chat"]]];
+      const pinnedBody = fault === "empty" ? [null, null, []] :
+        fault === "empty_pinned" || fault === "reversed" ? [] :
+        fault === "short_pinned" ? [null] : fault === "null_pinned" ? null :
+        fault === "object_pinned" ? {} : [null, null, [["c_pin_1", "Pinned Chat"]]];
       const recentPage1 = fault === "truncated" ? [] : fault === "empty" ? [null, null, []] :
         [null, "cursor_p2", [["c_recent_1", "Recent Unpartitioned 1"], ["c_recent_2", "Recent Unpartitioned 2"]]];
+      const pinnedFrame = ["wrb.fr", "MaZiqc", fault === "bad_inner" ? "[" : JSON.stringify(pinnedBody),
+        null, null, fault === "error_frame" ? [5, "fixture_unreportable_raw_data"] : null,
+        fault === "wrong_marker" ? "fixture_unreportable_raw_marker" : "pinned"];
+      const recentFrame = ["wrb.fr", "MaZiqc", JSON.stringify(recentPage1), null, null, null, "recent"];
+      const frames = fault === "reversed" ? [recentFrame, pinnedFrame] :
+        fault === "missing_pinned" ? [recentFrame] : fault === "missing_recent" ? [pinnedFrame] : [pinnedFrame, recentFrame];
       return {
         ok: true,
         status: 200,
         type: "basic",
-        text: async () =>
-          `)]}'\n100\n${JSON.stringify([
-            ["wrb.fr", "MaZiqc", JSON.stringify(pinnedBody), null, null, null, "pinned"],
-            ["wrb.fr", "MaZiqc", JSON.stringify(recentPage1), null, null, null, "recent"],
-          ])}\n`,
+        text: async () => {
+          if (fault === "truncated_transport") throw new Error("fixture_unreportable_raw_data");
+          const page = `)]}'\n100\n${JSON.stringify(frames)}\n`;
+          if (fault === "truncated_outer") return page + "[[";
+          if (fault === "missing_payload") return page + "42";
+          return page;
+        },
       };
     }
     return { ok: false, status: 404, type: "basic", text: async () => "" };
@@ -1093,11 +1111,49 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
   await expect(list()).resolves.toMatchObject({ transport: "fast_rpc", conversations: [] });
   await expect(read()).resolves.toMatchObject({ transport: "fast_rpc", turns: [] });
 
-  fault = "truncated";
-  await expect(list()).rejects.toThrow("FAST_LIST_CONVERSATIONS_FAILED");
-  await expect(read()).rejects.toThrow("FAST_GET_CONVERSATION_FAILED");
-  fault = "truncated_page";
-  await expect(list()).rejects.toThrow("FAST_LIST_CONVERSATIONS_FAILED");
+  for (const kind of ["empty_pinned", "reversed"] as const) {
+    fault = kind;
+    await expect(list()).resolves.toMatchObject({
+      transport: "fast_rpc",
+      conversations: res.filter((entry) => !entry.pinned),
+    });
+  }
+
+  const listDiagnostic = async (kind: Fault) => {
+    fault = kind;
+    const message = await list().then(
+      () => { throw new Error("strict list fixture unexpectedly succeeded"); },
+      (err: Error) => err.message,
+    );
+    expect(message).toMatch(/^FAST_LIST_CONVERSATIONS_FAILED:/);
+    expect(message).not.toContain("fixture_unreportable_raw");
+    const offset = message.indexOf("{");
+    expect(offset).toBeGreaterThan(0);
+    return JSON.parse(message.slice(offset));
+  };
+  for (const kind of ["missing_pinned", "missing_recent", "wrong_marker", "error_frame", "bad_inner",
+    "truncated_outer", "missing_payload", "short_pinned", "null_pinned", "object_pinned",
+    "truncated", "truncated_page", "wrong_page_marker"] as const) {
+    await listDiagnostic(kind);
+  }
+  expect(await listDiagnostic("error_frame")).toMatchObject({
+    frameCount: 2, frames: [expect.objectContaining({ marker: "pinned", isErrorFrame: true, rpcErrCode: 5 }), expect.any(Object)],
+  });
+  expect(await listDiagnostic("wrong_marker")).toMatchObject({
+    frameCount: 2, frames: [expect.objectContaining({ marker: "other", bodyType: "array" }), expect.any(Object)],
+  });
+  expect(await listDiagnostic("truncated_page")).toMatchObject({
+    frameCount: 1, frames: [expect.objectContaining({ marker: "recent", bodyLen: 0, body2Type: "undefined" })],
+  });
+  fault = "truncated_transport";
+  await expect(list()).rejects.toThrow(/^FAST_LIST_CONVERSATIONS_FAILED: RPC response body could not be read[.]$/);
+  fault = "http_body";
+  await expect(list()).rejects.toThrow(/^batchexecute\(MaZiqc\) returned HTTP 500[.]$/);
+
+  for (const kind of ["truncated", "read_null"] as const) {
+    fault = kind;
+    await expect(read()).rejects.toThrow("FAST_GET_CONVERSATION_FAILED");
+  }
 
   fault = "missing";
   await expect(list()).rejects.toThrow("FAST_LIST_CONVERSATIONS_FAILED");
