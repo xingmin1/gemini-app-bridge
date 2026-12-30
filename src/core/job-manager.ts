@@ -2785,6 +2785,9 @@ export class JobManager {
     }
     const keepInHistory = Boolean(effectiveOpts.keepInHistory);
     const foregroundTask = effectiveOpts.foregroundTask === true;
+    if (foregroundTask && this.driver.connectionMode === "orca") {
+      throw new Error("FOREGROUND_TASK_UNSUPPORTED: Orca uses its own background page. Omit --foreground-task.");
+    }
     if (foregroundTask && (chatMode !== "task" || !effectiveOpts.newChat || !keepInHistory ||
         effectiveOpts.conversationId || effectiveOpts.sessionKey || effectiveOpts.allowActiveTabReuse ||
         this.driver.connectionMode !== "extension" || !this.driver.supportsTabSlots?.())) {
@@ -2793,6 +2796,9 @@ export class JobManager {
     const reuseActiveTab = Boolean(
       effectiveOpts.allowActiveTabReuse && !effectiveOpts.newChat && !effectiveOpts.sessionKey && !effectiveOpts.conversationId,
     );
+    if (reuseActiveTab && this.driver.connectionMode === "orca") {
+      throw new Error("ACTIVE_TAB_REUSE_UNSUPPORTED: Orca uses only Bridge-owned pages.");
+    }
     const cleanupPolicy: CleanupPolicy = effectiveOpts.conversationId
       ? "unmanaged"
       : effectiveOpts.sessionKey
@@ -3256,6 +3262,11 @@ export class JobManager {
           return { gateSnapshot: undefined };
         };
 
+        const domPrompt =
+          askOpts.skillSpec && !askOpts.conversationId && !fastCheck.existingSession
+            ? `<system_skill name="${String(askOpts.skillSpec.name || "skill").replace(/[<>"'\r\n]/g, "").trim() || "skill"}">\n${askOpts.skillSpec.prompt.trim()}\n</system_skill>\n\n${askOpts.prompt}`
+            : askOpts.prompt;
+        if (chatMode === "task") await this.driver.prepareTaskDraft?.(domPrompt);
         const initialPrep = await prepareFreshComposer();
         if (initialPrep.gateSnapshot) {
           releasePreSubmit();
@@ -3265,10 +3276,6 @@ export class JobManager {
         const cancelledBeforeSubmit = checkCancelledBeforeSubmit();
         if (cancelledBeforeSubmit) return cancelledBeforeSubmit;
 
-        const domPrompt =
-          askOpts.skillSpec && !askOpts.conversationId && !fastCheck.existingSession
-            ? `<system_skill name="${String(askOpts.skillSpec.name || "skill").replace(/[<>"'\r\n]/g, "").trim() || "skill"}">\n${askOpts.skillSpec.prompt.trim()}\n</system_skill>\n\n${askOpts.prompt}`
-            : askOpts.prompt;
         let submitRes: Awaited<ReturnType<GeminiDriver["submitPrompt"]>>;
         try {
           submitRes = chatMode === "task"

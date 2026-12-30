@@ -6,7 +6,7 @@ async function main(): Promise<void> {
   const serve = args[0] === "--serve";
   const connect = args[0] === "--connect";
   const { loadConfig } = await import("./config.js");
-  const config = loadConfig(serve || connect ? ["--driver", "extension", ...args.slice(1)] : args);
+  const config = loadConfig(serve || connect ? args.slice(1) : args);
   if (connect) {
     const { connectToBackground } = await import("./connect.js");
     await connectToBackground(config);
@@ -16,25 +16,37 @@ async function main(): Promise<void> {
   const logger = createLogger(config.debug);
 
   if (serve) {
-    if (config.driver !== "extension") throw new Error("--serve requires the extension driver.");
-    const [{ ExtensionDriver }, { createBackgroundMcpHandler }] = await Promise.all([
-      import("./drivers/extension-driver.js"),
-      import("./background.js"),
-    ]);
-    const driver = new ExtensionDriver(config, logger);
+    if (config.driver === "playwright") throw new Error("--serve supports the orca or extension driver.");
+    const { createBackgroundMcpHandler } = await import("./background.js");
+    const extension = config.driver === "extension";
+    const driver = extension
+      ? new (await import("./drivers/extension-driver.js")).ExtensionDriver(config, logger)
+      : new (await import("./drivers/orca-driver.js")).OrcaDriver(config);
+    const bridge = "getBridge" in driver ? driver.getBridge()
+      : new (await import("./extension/bridge.js")).ExtensionBridgeServer({
+          port: config.extensionPort,
+          token: config.extensionToken,
+          bridgeConfigPath: config.bridgeConfigPath,
+        }, logger);
     const handler = createBackgroundMcpHandler(driver);
-    await driver.getBridge().start(handler);
+    await bridge.start(handler, extension);
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
       process.once(signal, () => {
         handler.dispose?.();
-        void driver.shutdown();
+        void Promise.all([driver.shutdown(), extension ? Promise.resolve() : bridge.stop()]).catch((error) => {
+          logger.error("Bridge shutdown failed", { error: String(error) });
+          process.exitCode = 1;
+        });
       });
     }
     return;
   }
 
   let driver: GeminiDriver;
-  if (config.driver === "extension") {
+  if (config.driver === "orca") {
+    const { OrcaDriver } = await import("./drivers/orca-driver.js");
+    driver = new OrcaDriver(config);
+  } else if (config.driver === "extension") {
     const { ExtensionDriver } = await import("./drivers/extension-driver.js");
     driver = new ExtensionDriver(config, logger);
   } else {

@@ -9,9 +9,9 @@ export type SessionStatus =
   | "disconnected"
   | "error";
 
-export type ConnectionMode = "extension" | "cdp" | "persistent_profile";
+export type ConnectionMode = "orca" | "extension" | "cdp" | "persistent_profile";
 
-export type DriverKind = "playwright" | "extension";
+export type DriverKind = "orca" | "playwright" | "extension";
 
 export type BrowserChannel = "chrome" | "msedge" | "chromium";
 
@@ -281,6 +281,8 @@ export interface StreamProbe {
 
 export interface AppConfig {
   driver: DriverKind;
+  orcaWorktree?: string;
+  orcaProfile?: string;
   appUrl: string;
   authUser?: string;
   authUserPool?: string[];

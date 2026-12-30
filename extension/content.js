@@ -3101,11 +3101,30 @@
     return bytes;
   }
 
-  async function uploadFiles(preparedFiles) {
+  function isToolsMenuOpen() {
+    const candidates = document.querySelectorAll(
+      'gem-popover menu, gem-popover gem-menu-item, gem-popover [role="menuitem"], gem-popover [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemcheckbox"]',
+    );
+    for (const el of candidates) {
+      if (!isVisible(el)) continue;
+      if (
+        el.getAttribute("role") === "menuitemradio" ||
+        (typeof el.querySelector === "function" &&
+          el.querySelector('[role="menuitemradio"], [data-test-id^="bard-mode-option-"]'))
+      ) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  async function uploadFiles(preparedFiles, observationSince) {
+    const browserUpload = typeof observationSince === "number";
     if (!Array.isArray(preparedFiles) || preparedFiles.length === 0) return { uploaded: 0 };
 
     const isLiveGeminiHost = window.location?.hostname === "gemini.google.com";
-    const fileBytes = preparedFiles.map((f) => ({
+    const fileBytes = browserUpload ? [] : preparedFiles.map((f) => ({
       name: f.name,
       mimeType: f.mimeType || "application/octet-stream",
       bytes: base64ToUint8Array(f.base64),
@@ -3577,20 +3596,21 @@
         .getEntriesByType("resource")
         .filter((r) =>
           typeof r.name === "string" && r.name.includes("google.com/upload/") && r.name.includes("upload_id=") &&
+          (!browserUpload || r.startTime >= observationSince) &&
           // A completed timing is not a successful upload when HTTP failure is visible.
           !(taskFileBatch && r.responseStatus >= 400 && r.responseStatus < 600)
         )
         .length;
     };
-    if (isLiveGeminiHost && typeof performance?.clearResourceTimings === "function") {
+    if (!browserUpload && isLiveGeminiHost && typeof performance?.clearResourceTimings === "function") {
       try {
         performance.clearResourceTimings();
       } catch {
         // ignore
       }
     }
-    const initialScottyUploads = isLiveGeminiHost ? countCompletedScottyUploads() : 0;
-    const initialPreviewCount = readUploadPreviews().length;
+    const initialScottyUploads = !browserUpload && isLiveGeminiHost ? countCompletedScottyUploads() : 0;
+    const initialPreviewCount = browserUpload ? 0 : readUploadPreviews().length;
     const initialBanner = findVisibleBannerText();
     const hasNonImageUploadError = () => {
       const banner = findVisibleBannerText();
@@ -3685,24 +3705,6 @@
       return null;
     };
 
-    const isToolsMenuOpen = () => {
-      const candidates = document.querySelectorAll(
-        'gem-popover menu, gem-popover gem-menu-item, gem-popover [role="menuitem"], gem-popover [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemcheckbox"]',
-      );
-      for (const el of candidates) {
-        if (!isVisible(el)) continue;
-        if (
-          el.getAttribute("role") === "menuitemradio" ||
-          (typeof el.querySelector === "function" &&
-            el.querySelector('[role="menuitemradio"], [data-test-id^="bard-mode-option-"]'))
-        ) {
-          continue;
-        }
-        return true;
-      }
-      return false;
-    };
-
     const closeOpenToolsMenu = (btn) => {
       if (isToolsMenuOpen()) {
         (btn || queryFirstVisible(SELECTORS.toolsDrawerButton))?.click();
@@ -3740,11 +3742,11 @@
     // Gemini 4 lazily mounts the active composer's <uploader> inside <simplified-input-menu> only while
     // Upload & tools is open. Always open it on upload (even if stale <uploader> inputs from a prior SPA
     // route still exist in the DOM) so we attach to the live composer's UploaderComponent!
-    let openedToolsBtn = null;
+    let openedToolsBtn = browserUpload ? queryFirstVisible(SELECTORS.toolsDrawerButton) : null;
     const editor = imageBatch && queryFirstVisible(SELECTORS.composer);
     const activeArea = editor && editor.closest?.("input-area-v2, input-container, #composer-area");
     const imageEditor = activeArea && typeof ClipboardEvent === "function" && editor;
-    if (!imageEditor && document.querySelector?.("simplified-input-menu")) {
+    if (!browserUpload && !imageEditor && document.querySelector?.("simplified-input-menu")) {
       const toolsBtn = queryFirstVisible(SELECTORS.toolsDrawerButton);
       if (toolsBtn) {
         openedToolsBtn = toolsBtn;
@@ -3772,7 +3774,7 @@
 
     try {
       if (imageBatch && initialPreviewCount) throw new Error("Existing image previews in composer; refusing to mix attachments.");
-      let attached = false;
+      let attached = browserUpload;
       // Once a batch is dispatched, a missing filename or a slow thumbnail is
       // not evidence that the upload failed. Never replay it on another input.
       const hasUploadActivity = () =>
@@ -3784,8 +3786,8 @@
         );
       // Never spray duplicate uploads across fallback inputs/drop targets once
       // Scotty or a spinner proves the current file batch was already accepted.
-      const canSend = () => !(imageBatch && attached) && !hasUploadActivity() && !arePreviewsConfirmed();
-      if (imageEditor) {
+      const canSend = () => !browserUpload && !(imageBatch && attached) && !hasUploadActivity() && !arePreviewsConfirmed();
+      if (!browserUpload && imageEditor) {
         placeSelectionInEditor(imageEditor, false);
         await nextUnthrottledTick();
         const handled = !imageEditor.dispatchEvent(new ClipboardEvent("paste", {
@@ -3957,7 +3959,7 @@
         hasAnyVisible(SELECTORS.uploadSpinner);
 
       const useStrictScottyWait = Boolean(
-        document.readyState && hasMainHook && typeof performance?.getEntriesByType === "function",
+        document.readyState && (hasMainHook || browserUpload) && typeof performance?.getEntriesByType === "function",
       );
       const hasScottyCompletion = () =>
         countCompletedScottyUploads() >= initialScottyUploads + preparedFiles.length;
@@ -4543,6 +4545,122 @@
     return { stopped: true };
   }
 
+
+  function markOrcaElement(el, mark) {
+    if (!el || !/^[a-f0-9-]{36}$/.test(mark)) throw new Error("No identified Gemini element for Orca.");
+    el.setAttribute("data-gemini-orca-target", mark);
+    return `[data-gemini-orca-target="${mark}"]`;
+  }
+
+  async function orcaDigest(value) {
+    const input = new TextEncoder().encode(String(value).replace(/\s+/g, " ").trim());
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
+    return Array.from(hash, n => n.toString(16).padStart(2, "0")).join("");
+  }
+
+  function orcaFindPicker() {
+    return queryFirstVisible(SELECTORS.uploadLocalMenuItem) ||
+      Array.from(document.querySelectorAll('gem-popover gem-menu-item, [role="menu"] [role="menuitem"], [role="menu"] button'))
+        .find(el => isVisible(el) && /upload\s*files?|上传文件|本地文件/i.test(
+          `${el.getAttribute("aria-label") || ""} ${el.textContent || ""}`,
+        ));
+  }
+
+  function orcaUploadTarget(mark) {
+    const editor = queryFirstVisible(SELECTORS.composer);
+    const scope = editor?.closest("input-area-v2, input-container, #composer-area");
+    if (!scope) throw new Error("UPLOAD_COMPOSER_MISSING: The Gemini attachment composer was not found.");
+    if (scope.querySelector(SELECTORS.uploadPreview.join(", "))) {
+      throw new Error("UPLOAD_EXISTING_ATTACHMENT: The Bridge-owned composer already has an attachment.");
+    }
+    const picker = orcaFindPicker();
+    if (picker) return { selector: markOrcaElement(picker, mark), since: performance.now() };
+    const trigger = queryFirstVisible(SELECTORS.uploadTrigger, scope);
+    if (!trigger) throw new Error("UPLOAD_TRIGGER_MISSING: The Gemini upload menu button was not found.");
+    return { trigger: markOrcaElement(trigger, mark) };
+  }
+
+  async function orcaUploadPicker(mark) {
+    const picker = await waitForUi(orcaFindPicker, 4000);
+    if (!picker) throw new Error("UPLOAD_PICKER_MISSING: The local file choice was not found.");
+    return { selector: markOrcaElement(picker, mark), since: performance.now() };
+  }
+
+  async function orcaPrepareSend(mode, digest) {
+    if (mode === "task" && getActiveChatMode() !== "task") {
+      throw new Error("TASK_MODE_SWITCH_FAILED: Task is not selected on the Orca page.");
+    }
+    const composer = queryFirstVisible(SELECTORS.composer);
+    const text = composer?.value ?? composer?.innerText ?? "";
+    if (!composer || await orcaDigest(text) !== digest) {
+      throw new Error("The Orca composer did not retain the expected prompt.");
+    }
+    const scope = composer.closest("input-area-v2, input-container, #composer-area");
+    const target = await waitForUi(() => (scope && queryFirstVisible(SELECTORS.sendButton, scope, isCandidateSendButton)) || findSendButton(), 4000);
+    if (!target) throw new Error("The Gemini send button is not enabled.");
+    const rect = target.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    const hit = document.elementFromPoint(x, y);
+    const host = target.closest("gem-icon-button.send-button");
+    if (!hit || !(target.contains(hit) || hit === host)) {
+      throw new Error("The Gemini send button does not own the click point.");
+    }
+    const before = probeStream();
+    return { x, y, before: { prevUserCount: before.userCount, prevResponseCount: before.responseCount,
+      prevLastResponseHtmlLength: before.lastHtmlLength } };
+  }
+
+  async function orcaArtifactControls(index, pending, savedNames) {
+    const turn = readTurnElements(SELECTORS.modelResponse)[index];
+    if (!turn) return [];
+    const names = new Set(savedNames);
+    const keys = new Set();
+    const controls = [];
+    const cardSelector = [
+      "generated-file", "artifact-card", "file-attachment", "remy-artifact-card", "spark-file-card", "download-card",
+      ".file-card", ".artifact-card", '[data-test-id*="artifact" i]', '[data-test-id*="file-card" i]',
+    ].join(", ");
+    const readFilename = (value) => {
+      const name = String(value || "").replace(/^(?:download(?:\s+file)?|下载)\s*[:：]?\s*/i, "").trim();
+      return name && name.length <= 120 && !/[\\/\r\n]/.test(name) && ARTIFACT_FILE_EXT_RE.test(name) ? name : null;
+    };
+    for (const el of turn.querySelectorAll('a[href], button, [role="button"]')) {
+      if (!isVisible(el) || el.disabled || el.getAttribute("aria-disabled") === "true" ||
+          el.closest(ARTIFACT_EXCLUDED_CLOSEST)) continue;
+      const card = el.closest(cardSelector);
+      const label = el.getAttribute("aria-label") || el.getAttribute("title") || "";
+      const explicitlyDownloads = el.hasAttribute("download") ||
+        /^(?:download\b|下载)/i.test(label.trim()) ||
+        /(?:^|-)download(?:-|$)/i.test(el.getAttribute("data-test-id") || "") ||
+        Boolean(el.querySelector('[data-mat-icon-name="download"]'));
+      const href = el.getAttribute("href") || el.getAttribute("data-download-url");
+      let key = null;
+      if (href) {
+        const url = new URL(href, location.href);
+        const trusted = url.origin === location.origin || ARTIFACT_HOST_RE.test(url.hostname);
+        if (!trusted || !["https:", "blob:"].includes(url.protocol)) continue;
+        key = await orcaDigest(url.href);
+      }
+      if (!explicitlyDownloads && !(key && Object.hasOwn(pending, key))) continue;
+      const name =
+        (key && pending[key]) || readFilename(el.getAttribute("download")) ||
+        readFilename(el.getAttribute("data-filename")) || readFilename(label) ||
+        readFilename(card?.getAttribute("data-filename")) ||
+        [...(card?.querySelectorAll("[data-filename], [data-file-name], [filename], [title], [aria-label]") || [])]
+          .flatMap(node => ["data-filename", "data-file-name", "filename", "title", "aria-label"]
+            .map(attribute => readFilename(node.getAttribute(attribute))))
+          .find(Boolean) ||
+        readFilename(card?.querySelector('[data-test-id*="file-name" i], .filename, .file-name')?.textContent) ||
+        readFilename(el.textContent);
+      if (!name || names.has(name) || (key && keys.has(key))) continue;
+      const mark = crypto.randomUUID();
+      controls.push({ name, key, selector: markOrcaElement(el, mark) });
+      names.add(name);
+      if (key) keys.add(key);
+    }
+    return controls;
+  }
+
   const MANAGED_WINDOW_NAME = "__gemini_mcp_isolated_tab__";
 
   async function dispatchAction(message) {
@@ -4565,6 +4683,18 @@
     }
     try {
       switch (message.action) {
+        case "orca_mark_composer":
+          return markOrcaElement(await waitForUi(() => queryFirstVisible(SELECTORS.composer), 6000), message.mark);
+        case "orca_upload_target":
+          return await orcaUploadTarget(message.mark);
+        case "orca_upload_picker":
+          return await orcaUploadPicker(message.mark);
+        case "orca_confirm_upload":
+          return await uploadFiles(message.files, message.since);
+        case "orca_prepare_send":
+          return await orcaPrepareSend(message.mode, message.digest);
+        case "orca_artifact_controls":
+          return await orcaArtifactControls(message.index, message.pending, message.savedNames);
         case "check_managed_ownership":
           return { owned: window.name === MANAGED_WINDOW_NAME };
         case "claim_managed_ownership":

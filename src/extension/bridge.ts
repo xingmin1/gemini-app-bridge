@@ -158,7 +158,7 @@ export class ExtensionBridgeServer {
     return () => { this.connectedListeners.delete(listener); };
   }
 
-  async start(handleMcp?: http.RequestListener): Promise<void> {
+  async start(handleMcp?: http.RequestListener, acceptExtension = true): Promise<void> {
     if (this.started) return;
 
     const tokenInfo = await loadOrCreateBridgeToken(
@@ -191,14 +191,14 @@ export class ExtensionBridgeServer {
     httpServer.headersTimeout = 65_000;
     httpServer.requestTimeout = 0;
 
-    const wss = new WebSocketServer({
+    const wss = acceptExtension ? new WebSocketServer({
       noServer: true,
       maxPayload: MAX_PAYLOAD_BYTES,
       perMessageDeflate: false,
-    });
+    }) : null;
 
     httpServer.on("upgrade", (req, socket, head) => {
-      if (!this.validateUpgradeRequest(req)) {
+      if (!wss || !this.validateUpgradeRequest(req)) {
         this.logger.warn("Rejected WebSocket upgrade request", {
           path: req.url?.split("?")[0],
           host: req.headers.host,
@@ -234,8 +234,8 @@ export class ExtensionBridgeServer {
     this.wss = wss;
     this.started = true;
 
-    this.logger.info("Extension WebSocket bridge listening on loopback", {
-      endpoint: `ws://127.0.0.1:${this.boundPort}${BRIDGE_PATH}`,
+    this.logger.info(acceptExtension ? "Extension WebSocket bridge listening on loopback" : "MCP daemon listening on loopback", {
+      endpoint: acceptExtension ? `ws://127.0.0.1:${this.boundPort}${BRIDGE_PATH}` : `http://127.0.0.1:${this.boundPort}/mcp`,
       tokenFile: tokenInfo.configPath,
       tokenCreated: tokenInfo.created,
     });

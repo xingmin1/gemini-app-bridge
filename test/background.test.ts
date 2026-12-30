@@ -123,3 +123,42 @@ it("keeps one authenticated bridge available after sequential MCP clients exit",
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+
+it.each([
+  { backend: "orca", state: "ready", active: false, ready: true, idle: true },
+  { backend: "orca", state: "ready", active: true, ready: false, idle: false },
+  { backend: "orca", state: "needs_login", active: false, ready: false, idle: true },
+  { backend: "extension", state: "disconnected", active: false, ready: false, idle: true },
+] as const)("reports backend readiness for $backend/$state (active=$active)", async (expected) => {
+  const driver = {
+    config: { driver: expected.backend },
+    connectionMode: expected.backend,
+    inspectSession: async () => ({ status: expected.state, connectionMode: expected.backend }),
+    getDiagnostics: () => expected.backend === "orca" ? { driver: "orca" } : { extensionConnected: false },
+  } as GeminiDriver;
+  const jobs = {
+    getActiveJobId: () => expected.active ? "job_fixture" : null,
+    getActiveFastJobIds: () => [],
+    getActiveDomJobIds: () => expected.active ? ["job_fixture"] : [],
+    getJobSummaries: () => ({ activeJobs: [], recentJobs: [] }),
+    getCleanupDiagnostics: async () => ({}),
+  } as unknown as JobManager;
+  const server = new McpServer({ name: "gemini-ready-test", version: "1" });
+  registerStatusTools(server, driver, jobs);
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "gemini-ready-client", version: "1" });
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const response = await client.callTool({ name: "gemini_status", arguments: { ensureOpen: true } });
+    const { active, ...readiness } = expected;
+    expect(response.structuredContent).toMatchObject({ readiness });
+    if (expected.backend === "orca") {
+      expect(response.structuredContent?.diagnostics).not.toHaveProperty("extensionConnected");
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});

@@ -1,12 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { RequestListener } from "node:http";
-import type { ExtensionDriver } from "./drivers/extension-driver.js";
+import type { GeminiDriver } from "./drivers/types.js";
 import { createGeminiMcpServer, createGeminiMcpState } from "./server.js";
 
 const MAX_POOLED_SERVERS = 6;
 
-export function createBackgroundMcpHandler(driver: ExtensionDriver): RequestListener & { dispose?: () => void } {
+export function createBackgroundMcpHandler(driver: GeminiDriver): RequestListener & { dispose?: () => void } {
   const state = createGeminiMcpState(driver);
   // Pre-warm 1 McpServer instance and reuse idle servers across stateless HTTP requests
   // to avoid reconstructing all 15 Zod tool schemas on every MCP call.

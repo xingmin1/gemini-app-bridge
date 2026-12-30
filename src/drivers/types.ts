@@ -252,6 +252,7 @@ export interface GeminiDriver {
     gateSnapshot?: SessionSnapshot;
   }>;
 
+  prepareTaskDraft?(prompt: string): Promise<void>;
   uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }>;
   submitPrompt(prompt: string, mode?: GeminiChatMode, foregroundTask?: boolean): Promise<SubmitPromptResult>;
   confirmResearchPlan(): Promise<{ confirmed: boolean; gateSnapshot?: SessionSnapshot }>;

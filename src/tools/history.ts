@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { JobManager } from "../core/job-manager.js";
+import { saveDownloadedArtifacts, validateSafeOutputPath } from "../core/artifacts.js";
 import { finalizeExtraction, stripGeminiCites } from "../core/markdown.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import type { CodeBlock } from "../types.js";
@@ -27,6 +28,8 @@ const GET_CONVERSATION_INPUT = {
   conversationId: z.string().min(1).optional().describe("Conversation ID or URL."),
   lastNTurns: z.number().int().min(1).max(100).default(10).describe("Recent turns limit."),
   includeThoughts: z.boolean().default(false).describe("Include thoughts."),
+  downloadArtifactsDir: z.string().min(1).optional().describe("Download file artifacts from the specified conversation to this local directory."),
+  artifactTurnIndex: z.number().int().min(0).optional().describe("Response index for download; defaults to the last returned turn."),
 };
 
 const LIST_CONVERSATIONS_INPUT = {
@@ -56,10 +59,19 @@ export function registerHistoryTools(
       },
       inputSchema: GET_CONVERSATION_INPUT,
     },
-    async ({ conversationId, lastNTurns, includeThoughts }) => {
+    async ({ conversationId, lastNTurns, includeThoughts, downloadArtifactsDir, artifactTurnIndex }) => {
       try {
+        if (downloadArtifactsDir && !conversationId) {
+          throw new Error("A conversation ID is required to download existing artifacts.");
+        }
+        if (artifactTurnIndex !== undefined && !downloadArtifactsDir) {
+          throw new Error("artifactTurnIndex requires downloadArtifactsDir.");
+        }
+        if (downloadArtifactsDir) {
+          validateSafeOutputPath(downloadArtifactsDir, { outputRoot: driver.config.outputRoot, isDirectory: true });
+        }
         // Zero-tab fast-path via hNvQHb (ListConversationTurns): no Chrome tab, no DOM lease needed!
-        if (conversationId && typeof driver.fastGetConversation === "function") {
+        if (conversationId && !downloadArtifactsDir && typeof driver.fastGetConversation === "function") {
           try {
             const fastConv = await driver.fastGetConversation({
               conversationId,
@@ -126,8 +138,10 @@ export function registerHistoryTools(
             return okToolResult({ ok: false, session: preSession, turns: [] });
           }
 
+          let openedId: string | undefined;
           if (conversationId) {
             const opened = await driver.openConversation(conversationId);
+            openedId = opened.id;
             if (opened.gateSnapshot) {
               return okToolResult({ ok: false, session: opened.gateSnapshot, turns: [] });
             }
@@ -136,6 +150,10 @@ export function registerHistoryTools(
           const session = await driver.inspectSession({ ensureOpen: false });
           if (isGatedStatus(session)) {
             return okToolResult({ ok: false, session, turns: [] });
+          }
+
+          if (downloadArtifactsDir && (!openedId || session.conversationId !== openedId)) {
+            throw new Error("The browser did not confirm the requested conversation for download.");
           }
 
           const rawTurns = await driver.extractRawConversation({
@@ -155,6 +173,15 @@ export function registerHistoryTools(
             };
           });
 
+          if (downloadArtifactsDir) {
+            const index = artifactTurnIndex ?? rawTurns.at(-1)?.index;
+            if (index === undefined) throw new Error("The conversation has no response turn to download.");
+            const raw = await driver.extractRawTurn(index, { includeThoughts: false, extractImages: false, extractArtifacts: true });
+            const { saved, failed } = await saveDownloadedArtifacts(
+              raw.artifacts ?? [], downloadArtifactsDir, `conversation-turn-${index}`, { outputRoot: driver.config.outputRoot },
+            );
+            return okToolResult({ ok: true, session, turns, artifactTurnIndex: index, savedArtifacts: saved, failedArtifacts: failed });
+          }
           return okToolResult({
             ok: true,
             session,

@@ -144,10 +144,17 @@ export function registerStatusTools(
                   error: err instanceof Error ? err.message : String(err),
                 }))
               : undefined;
+        const idle = !activeJobId && !activeDomJobIds.length && !activeFastJobIds.length && !activeJobs.length &&
+          rawSession.status !== "generating" && rawSession.status !== "awaiting_task_approval" &&
+          rawSession.status !== "awaiting_research_plan";
+        const tokenReady = rawSession.status === "disconnected" && zeroTabReady &&
+          tokenStatus?.status === "valid" && !tokenStatus.expired;
+        const state = tokenReady ? "ready" : rawSession.status;
         const cleanup = await jobManager.getCleanupDiagnostics();
         return okToolResult({
           ok: ready,
           ready,
+          readiness: { backend: driver.config.driver, state, ready: state === "ready" && idle, idle },
           zeroTabReady,
           imagePool: imagePoolFor(driver, jobManager)?.status(),
           ...(activeJobId ? { activeJobId } : {}),

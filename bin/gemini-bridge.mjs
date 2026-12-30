@@ -272,7 +272,6 @@ async function ensureBridgeListening({ port, configPath, noAutoServe }) {
           stdio: "ignore",
           env: {
             ...process.env,
-            GEMINI_DRIVER: "extension",
             GEMINI_EXTENSION_PORT: String(port),
             GEMINI_BRIDGE_CONFIG_PATH: configPath,
             GEMINI_EXTENSION_TEST_ORIGIN: "",
@@ -517,7 +516,7 @@ function pairSummary(configPath, port) {
 }
 
 async function cmdStatus(argv) {
-  const { opts } = parseCliArgs(argv, GLOBAL_SPECS);
+  const { opts } = parseCliArgs(argv, { ...GLOBAL_SPECS, "ensure-open": { type: "boolean" } });
   if (opts.help) return printHelp();
   const { port, configPath } = resolvePortAndConfig(opts);
   const up = await ensureBridgeListening({
@@ -530,7 +529,7 @@ async function cmdStatus(argv) {
   if (up) {
     try {
       const res = await withMcpClient(opts, (c) =>
-        c.callTool({ name: "gemini_status", arguments: { ensureOpen: false } }),
+        c.callTool({ name: "gemini_status", arguments: { ensureOpen: Boolean(opts["ensure-open"]) } }),
       );
       bridge = extractToolPayload(res).payload;
     } catch (err) {
@@ -1068,14 +1067,14 @@ Usage:
   gemini-bridge [--port <n>] [--config <bridge.json>] [--no-auto-serve] [--json] [--help] <command> ...
 
 Core Commands:
-  status                                  Show daemon, pairing, extension & session status
+  status [--ensure-open]                  Show daemon and backend readiness; optionally open a managed page
   health [--auth-user <slot>]             Run full health diagnostic via cli.py
   tools                                   List all 19 Bridge MCP tools and arguments
   ask [options] <prompt|->                Ask Gemini (default --mode chat, --isolation temporary)
     --mode chat|task  --output-dir <dir>  --task-approval report_only|auto_allow_once
     --isolation temporary|session|persistent
     --session-key <k>  --conversation-id <id>  --new-chat  --keep-in-history
-    --foreground-task (with --mode task --new-chat --keep-in-history)
+    --foreground-task (explicit extension backend only, with --mode task --new-chat --keep-in-history)
     --model Carbon|Neon|Hydrogen|Auto  --feature default|deep_research|create_image|canvas
     --research-plan auto_confirm|pause (for --feature deep_research; default auto_confirm)
     --gem <id>  --notebook <id> (repeatable)  --file <path> (repeatable; runs redact-check)
@@ -1095,7 +1094,7 @@ Core Commands:
     --days-of-week <1..7,...>  --repeat-count <1..1000>  --time-zone <iana>
     --model <m>  --language-code <code>  --conversation-id <id>  --no-auto-confirm  --auth-user <slot>
   conversations [--limit <1..200>] [--query <text>]
-  read [<conversationId>] [--last-turns <1..100>] [--thoughts]
+  read [<conversationId>] [--last-turns <1..100>] [--thoughts] [--output-dir <dir> --turn-index <n>]
   new-chat [--model <m>] [--temporary]
   send [<conversationId>] <prompt>
     --conversation-id <id>  --new-chat  --no-keep-history  --model <m>
@@ -1281,6 +1280,8 @@ async function main() {
       const parsed = parseCliArgs(rest, {
         ...GLOBAL_SPECS,
         "last-turns": { type: "string" },
+        "output-dir": { type: "string" },
+        "turn-index": { type: "string" },
         thoughts: { type: "boolean" },
         "include-thoughts": { type: "boolean" },
       });
@@ -1291,6 +1292,8 @@ async function main() {
         (o, pos) => ({
           ...(pos[0] ? { conversationId: pos[0] } : {}),
           ...(o["last-turns"] ? { lastNTurns: parseIntStrict(o["last-turns"], "--last-turns", 1, 100) } : {}),
+          ...(o["output-dir"] ? { downloadArtifactsDir: o["output-dir"] } : {}),
+          ...(o["turn-index"] !== undefined ? { artifactTurnIndex: parseIntStrict(o["turn-index"], "--turn-index", 0, Number.MAX_SAFE_INTEGER) } : {}),
           ...(o.thoughts || o["include-thoughts"] ? { includeThoughts: true } : {}),
         }),
         (payload) =>

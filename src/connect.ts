@@ -98,7 +98,9 @@ async function ensureDefaultDaemonListening(config: AppConfig): Promise<void> {
   try {
     if (acquired && !(await probeLoopbackPort(config.extensionPort))) {
       const entryPath = fileURLToPath(new URL("./index.js", import.meta.url));
-      const serveArgs = [entryPath, "--serve", "--extension-port", String(config.extensionPort)];
+      const serveArgs = [entryPath, "--serve", "--driver", config.driver, "--extension-port", String(config.extensionPort)];
+      if (config.orcaWorktree) serveArgs.push("--orca-worktree", config.orcaWorktree);
+      if (config.orcaProfile) serveArgs.push("--orca-profile", config.orcaProfile);
       if (config.authUser) {
         serveArgs.push("--auth-user", config.authUser);
       }

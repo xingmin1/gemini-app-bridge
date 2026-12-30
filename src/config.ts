@@ -40,11 +40,11 @@ function parseBool(value: string | boolean | undefined, defaultValue: boolean): 
 }
 
 function parseDriver(value: string | undefined): DriverKind {
-  const raw = (value ?? "playwright").trim().toLowerCase();
-  if (raw === "playwright" || raw === "extension") {
+  const raw = (value ?? "orca").trim().toLowerCase();
+  if (raw === "orca" || raw === "playwright" || raw === "extension") {
     return raw;
   }
-  throw new Error(`Invalid driver "${value}". Expected "playwright" or "extension".`);
+  throw new Error(`Invalid driver "${value}". Expected "orca", "playwright" or "extension".`);
 }
 
 function parseBrowserChannel(value: string | undefined): BrowserChannel {
@@ -263,6 +263,8 @@ export function loadConfig(
     strict: false,
     options: {
       driver: { type: "string" },
+      "orca-worktree": { type: "string" },
+      "orca-profile": { type: "string" },
       "app-url": { type: "string" },
       "auth-user": { type: "string" },
       "auth-user-pool": { type: "string" },
@@ -282,7 +284,7 @@ export function loadConfig(
   const driver = parseDriver(
     typeof values.driver === "string" && values.driver.length > 0
       ? values.driver
-      : env.GEMINI_DRIVER,
+      : env.GEMINI_DRIVER ?? (values["cdp-url"] || env.GEMINI_CDP_URL ? "playwright" : undefined),
   );
 
   const allowLocalUrl = parseBool(
@@ -386,7 +388,7 @@ export function loadConfig(
   const appUrl = validateAppUrl(rawAppUrl, allowLocalUrl);
   const cdpUrl = rawCdpUrl ? validateCdpUrl(rawCdpUrl) : undefined;
   const userDataDir =
-    driver === "extension" || cdpUrl
+    driver !== "playwright" || cdpUrl
       ? path.resolve(rawUserDataDir)
       : validateUserDataDir(rawUserDataDir, env, platform);
   const browserChannel = parseBrowserChannel(rawChannel);
@@ -394,6 +396,8 @@ export function loadConfig(
 
   return {
     driver,
+    orcaWorktree: (typeof values["orca-worktree"] === "string" ? values["orca-worktree"] : env.GEMINI_ORCA_WORKTREE)?.trim() || undefined,
+    orcaProfile: (typeof values["orca-profile"] === "string" ? values["orca-profile"] : env.GEMINI_ORCA_PROFILE)?.trim() || undefined,
     appUrl,
     authUser,
     ...(resolvedAuthUserPool ? { authUserPool: resolvedAuthUserPool } : {}),
