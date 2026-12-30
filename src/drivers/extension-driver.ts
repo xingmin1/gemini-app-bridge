@@ -257,6 +257,19 @@ export class ExtensionDriver implements GeminiDriver {
     });
   }
 
+  async fastListConversations(opts: { limit: number; query?: string }): Promise<ConversationSummary[]> {
+    if (!this.supportsZeroTabListModels()) {
+      throw new Error("FAST_TRANSPORT_UNAVAILABLE: The connected extension does not support fast history.");
+    }
+    const result = await this.bridge.callRpc<{ transport?: string; conversations?: ConversationSummary[] }>(
+      "strict_list_conversations", { ...opts, authUser: this.config.authUser }, 28_000,
+    );
+    if (result?.transport !== "fast_rpc" || !Array.isArray(result.conversations)) {
+      throw new Error("FAST_HISTORY_UNCONFIRMED: The extension did not confirm strict fast list.");
+    }
+    return result.conversations;
+  }
+
   async listConversations(opts: {
     limit: number;
     query?: string;
@@ -772,6 +785,7 @@ export class ExtensionDriver implements GeminiDriver {
     lastNTurns: number;
     includeThoughts: boolean;
     authUser?: string;
+    fastOnly?: boolean;
   }): Promise<FastGetConversationResult> {
     if (!this.config.appUrl.startsWith("https://gemini.google.com")) {
       throw new Error("FAST_PATH_SKIP: non-production appUrl uses DOM driver.");
@@ -789,7 +803,7 @@ export class ExtensionDriver implements GeminiDriver {
       withAuthUserUrl(this.config.appUrl, opts.authUser ?? this.config.authUser),
     );
     return this.bridge.callRpc<FastGetConversationResult>(
-      "fast_get_conversation",
+      opts.fastOnly ? "strict_get_conversation" : "fast_get_conversation",
       {
         conversationId: target.id,
         lastNTurns: opts.lastNTurns,

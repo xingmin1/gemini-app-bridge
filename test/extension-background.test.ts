@@ -990,16 +990,28 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
   const source = await readFile("extension/background.js", "utf8");
   const noListener = { addListener: () => {} };
   const maZiqcPayloads: string[] = [];
+  let fault: "none" | "http" | "missing" | "bootstrap" = "none";
 
   const fetchMock = vi.fn(async (url: string, init?: { body?: string }) => {
     const body = typeof init?.body === "string" ? init.body : "";
     if (url.endsWith("/app")) {
+      if (fault === "bootstrap") return { ok: false, status: 401, type: "basic", text: async () => "" };
       return {
         ok: true,
         status: 200,
         type: "basic",
         text: async () => `{"SNlM0e":"xsrf_list_tok","cfb2h":"boq_gemini-web-uiserver_20261202.12_p0"}`,
       };
+    }
+    if (fault === "http" && url.includes("batchexecute")) {
+      return { ok: false, status: 401, type: "basic", text: async () => "" };
+    }
+    if (fault === "missing" && url.includes("rpcids=MaZiqc")) {
+      return { ok: true, status: 200, type: "basic", text: async () => "[]" };
+    }
+    if (url.includes("rpcids=hNvQHb")) {
+      return { ok: true, status: 200, type: "basic", text: async () =>
+        JSON.stringify([["wrb.fr", "hNvQHb", JSON.stringify([[]]), null, null, null, "generic"]]) };
     }
     if (url.includes("rpcids=MaZiqc")) {
       const decoded = decodeURIComponent(body);
@@ -1068,6 +1080,28 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
   expect(maZiqcPayloads[0]).toContain("[1,null,1]");
   expect(maZiqcPayloads[0]).toContain("[0,null,1,null,null,null,null,null,null,1]");
   expect(maZiqcPayloads[1]).toContain("cursor_p2");
+
+  const invoke = (method: string, args: object) =>
+    vm.runInContext(`handleRpcMethod(${JSON.stringify(method)}, ${JSON.stringify(args)})`, context);
+  const list = () => invoke("strict_list_conversations", { limit: 100 });
+  const read = () => invoke("strict_get_conversation", { conversationId: "fixture123" });
+  await expect(list()).resolves.toMatchObject({ transport: "fast_rpc", conversations: res });
+  await expect(read()).resolves.toMatchObject({ transport: "fast_rpc", turns: [] });
+
+  fault = "missing";
+  await expect(list()).rejects.toThrow("FAST_LIST_CONVERSATIONS_FAILED");
+  fault = "http";
+  vm.runInContext(`recoverSessionTokens = () => { throw new Error("unexpected session recovery"); };`, context);
+  for (const request of [list, read]) {
+    await expect(request()).rejects.toThrow("NEEDS_LOGIN");
+  }
+
+  fault = "bootstrap";
+  vm.runInContext(`inFlightTokenFetches.set("0", Promise.resolve({ xsrf: "unexpected-join" }));`, context);
+  for (const request of [list, read]) {
+    await expect(request()).rejects.toThrow();
+  }
+  expect(context.chrome.tabs.create).not.toHaveBeenCalled();
 });
 
 it("runs Deep Research completely zero-tab (Turn 1 plan -> auto-confirm Turn 2 -> vCj0tc artifact hydration)", async () => {

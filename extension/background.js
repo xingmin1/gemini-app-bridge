@@ -2590,6 +2590,8 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false, options =
     }
   }
 
+  // A strict history request cannot join a fetch that can recover via a tab.
+  if (options.allowRecovery === false) return directFetchAppBootstrapTokens(authSlot);
   const existingPromise = inFlightTokenFetches.get(key);
   if (!forceRefresh && existingPromise) {
     return existingPromise;
@@ -3389,12 +3391,13 @@ async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs,
   }
 }
 
-async function batchExecute(authSlot, rpcs) {
+async function batchExecute(authSlot, rpcs, fastOnly = false) {
   const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
   const rpcIds = Array.from(new Set(rpcs.map((r) => r.rpcid))).join(",");
   let preloadedTokens = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const tokens = preloadedTokens ?? (await fetchAppBootstrapTokens(authSlot, attempt > 0));
+    const tokens = preloadedTokens ??
+      (await fetchAppBootstrapTokens(authSlot, attempt > 0, { allowRecovery: !fastOnly }));
     preloadedTokens = null;
     const reqId = nextFastReqId();
     const url = `${base}/_/BardChatUi/data/batchexecute?rpcids=${encodeURIComponent(rpcIds)}&source-path=%2Fapp&bl=${encodeURIComponent(tokens.bl)}&hl=en&_reqid=${reqId}&rt=c`;
@@ -3431,7 +3434,7 @@ async function batchExecute(authSlot, rpcs) {
     }
     if (authRejected) {
       invalidateAppTokenCache(authSlot);
-      if (attempt === 0) {
+      if (!fastOnly && attempt === 0) {
         const rec = await recoverSessionTokens(authSlot, {
           mode: "auto",
           reason: "batchexecute_auth_rejected",
@@ -3446,7 +3449,7 @@ async function batchExecute(authSlot, rpcs) {
       }
       throw new Error("NEEDS_LOGIN: Google session expired during batchexecute.");
     }
-    if (res.status === 400 && attempt === 0) {
+    if (!fastOnly && res.status === 400 && attempt === 0) {
       invalidateAppTokenCache(authSlot);
       continue;
     }
@@ -3497,7 +3500,7 @@ async function batchExecute(authSlot, rpcs) {
     }
     if (sessionRejectedCode7) {
       invalidateAppTokenCache(authSlot);
-      if (attempt === 0) {
+      if (!fastOnly && attempt === 0) {
         const rec = await recoverSessionTokens(authSlot, {
           mode: "auto",
           reason: "batchexecute_code_7",
@@ -3512,7 +3515,7 @@ async function batchExecute(authSlot, rpcs) {
       }
       throw new Error("NEEDS_LOGIN: batchexecute rejected session (code 7).");
     }
-    if (attempt === 0 && parts.some((part) => part.error && /xsrf|48448350/i.test(part.error))) {
+    if (!fastOnly && attempt === 0 && parts.some((part) => part.error && /xsrf|48448350/i.test(part.error))) {
       invalidateAppTokenCache(authSlot);
       continue;
     }
@@ -4652,6 +4655,7 @@ async function fastManageTask(params = {}) {
 }
 
 async function fastListConversations(params = {}) {
+  const fastOnly = params.fastOnly === true;
   const authSlot = await resolveEffectiveAuthSlot(params);
   const limit = Math.min(200, Math.max(1, Number(params.limit) || 20));
   const query = typeof params.query === "string" ? params.query.trim().toLowerCase() : "";
@@ -4693,7 +4697,13 @@ async function fastListConversations(params = {}) {
   const firstParts = await batchExecute(authSlot, [
     { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, null, buildListFilter(1)]), identifier: "pinned" },
     { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, null, buildListFilter(0)]), identifier: "recent" },
-  ]);
+  ], fastOnly);
+  const validPage = (p) => p.rpcid === "MaZiqc" && !p.error && Array.isArray(p.body) &&
+    (p.body[2] == null || Array.isArray(p.body[2]));
+  if (fastOnly && (firstParts.some((p) => p.error) ||
+      !["pinned", "recent"].every((id) => firstParts.some((p) => p.identifier === id && validPage(p))))) {
+    throw new Error("FAST_LIST_CONVERSATIONS_FAILED: Incomplete or rejected pinned/recent RPC response.");
+  }
 
   let pinnedCursor = null;
   let recentCursor = null;
@@ -4720,8 +4730,11 @@ async function fastListConversations(params = {}) {
       pages += 1;
       const parts = await batchExecute(authSlot, [
         { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, cursor, buildListFilter(filterType)]), identifier },
-      ]);
+      ], fastOnly);
       const part = parts.find((p) => p.rpcid === "MaZiqc" && !p.error);
+      if (fastOnly && (!part || !validPage(part) || parts.some((p) => p.error))) {
+        throw new Error("FAST_LIST_CONVERSATIONS_FAILED: Missing or rejected continuation RPC response.");
+      }
       if (!part) break;
       const list = Array.isArray(part.body?.[2]) ? part.body[2] : [];
       appendItems(list, pinned);
@@ -4736,7 +4749,7 @@ async function fastListConversations(params = {}) {
     await drainCursor(recentCursor, 0, "recent", false);
   }
 
-  return out;
+  return fastOnly ? { transport: "fast_rpc", conversations: out } : out;
 }
 
 function normalizeConversationId(raw) {
@@ -4801,7 +4814,7 @@ async function fastGetArtifact(params = {}) {
   const authSlot = await resolveEffectiveAuthSlot(params);
   const parts = await batchExecute(authSlot, [
     { rpcid: "vCj0tc", payload: JSON.stringify([artifactId]), identifier: "generic" },
-  ]);
+  ], params.fastOnly === true);
   const part = parts.find((p) => p.rpcid === "vCj0tc" && !p.error);
   if (!part?.body) {
     const errPart = parts.find((p) => p.error);
@@ -4896,13 +4909,13 @@ function parseConversationTurnFromHnvqhb(rawTurn, includeThoughts = false) {
   };
 }
 
-async function hydrateArtifactsIfNeeded(authSlot, artifacts) {
+async function hydrateArtifactsIfNeeded(authSlot, artifacts, fastOnly = false) {
   if (!Array.isArray(artifacts) || artifacts.length === 0) return artifacts || [];
   const hydrated = [];
   for (const art of artifacts) {
     if (art && art.artifactId && (!art.text || art.text.trim().length === 0)) {
       try {
-        const fetched = await fastGetArtifact({ artifactId: art.artifactId, authUser: String(authSlot) });
+        const fetched = await fastGetArtifact({ artifactId: art.artifactId, authUser: String(authSlot), fastOnly });
         if (fetched && fetched.text && fetched.text.trim().length > 0) {
           hydrated.push({
             ...art,
@@ -4913,7 +4926,8 @@ async function hydrateArtifactsIfNeeded(authSlot, artifacts) {
           });
           continue;
         }
-      } catch {
+      } catch (err) {
+        if (fastOnly) throw err;
         // Keep unhydrated artifact metadata
       }
     }
@@ -4932,10 +4946,12 @@ async function fastGetConversation(params = {}) {
 
   // _.sUb: [wireCid, pageSize, pageToken, requestSource=1, theme=[0], clientCapabilities=[4]]
   const payload = JSON.stringify([toWireConversationId(cleanCid), lastNTurns, null, 1, [0], [4]]);
-  const parts = await batchExecute(authSlot, [{ rpcid: "hNvQHb", payload, identifier: "generic" }]);
+  const fastOnly = params.fastOnly === true;
+  const parts = await batchExecute(authSlot, [{ rpcid: "hNvQHb", payload, identifier: "generic" }], fastOnly);
   const errPart = parts.find((p) => p.rpcid === "hNvQHb" && p.error) || parts.find((p) => p.error);
   const okPart = parts.find((p) => p.rpcid === "hNvQHb" && !p.error);
-  if (!okPart?.body) {
+  if (!okPart?.body || (fastOnly && (errPart || !Array.isArray(okPart.body) ||
+      (okPart.body[0] != null && !Array.isArray(okPart.body[0]))))) {
     const errMsg = errPart?.error || "hNvQHb returned no conversation payload.";
     if (errPart?.errorCode === 5 || /not[ _-]found/i.test(errMsg)) {
       throw new Error(`CONVERSATION_NOT_FOUND: Conversation "${cleanCid}" does not exist or was deleted on Gemini Web.`);
@@ -4957,7 +4973,7 @@ async function fastGetConversation(params = {}) {
     if (!parsed) continue;
     // Hydrate latest turn artifacts if text was deferred behind artifactId
     if (i === orderedRaw.length - 1 && parsed.artifacts.length > 0) {
-      parsed.artifacts = await hydrateArtifactsIfNeeded(authSlot, parsed.artifacts);
+      parsed.artifacts = await hydrateArtifactsIfNeeded(authSlot, parsed.artifacts, fastOnly);
       const drArt = parsed.artifacts.find((a) => a.kind === "deep_research" && a.text?.trim());
       const canvasArt = parsed.artifacts.find((a) => (a.kind === "doc" || a.kind === "code") && a.text?.trim());
       if (drArt?.text?.trim()) {
@@ -4986,6 +5002,7 @@ async function fastGetConversation(params = {}) {
     title: rawMetaTitle || null,
     inProgress,
     convStatusState,
+    ...(fastOnly ? { transport: "fast_rpc" } : {}),
     turns: sliced,
     ...(params.includeRawSample ? { rawTurnCount: rawTurns.length, rawSample: rawTurns[0] ?? null } : {}),
   };
@@ -5979,6 +5996,14 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
 
     case "fast_manage_task": {
       return fastManageTask(params);
+    }
+
+    case "strict_list_conversations": {
+      return fastListConversations({ ...params, fastOnly: true });
+    }
+
+    case "strict_get_conversation": {
+      return fastGetConversation({ ...params, fastOnly: true });
     }
 
     case "fast_list_conversations": {

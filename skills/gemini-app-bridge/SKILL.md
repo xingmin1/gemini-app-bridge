@@ -15,7 +15,9 @@ gemini-bridge health
 ```
 
 - **Liveness rule**: Upstream Google removed `ViewerRpcs.getUserStatus`, so `gemini_usage` returns `usageUnsupported: true`. Judge readiness by `bridge.diagnostics.extensionConnected === true`, `bridge.zeroTabReady === true`, and `bridge.tokenStatus.status === "valid"`.
-- If the Chrome extension is disconnected, check that Google Chrome is running and has `~/.local/share/gemini-app-bridge/extension` loaded in `chrome://extensions` (`gemini-bridge sync-extension` syncs extension files and `0600` `local-config.json` auto-pairing automatically).
+- For the tuf3 Orca route use the paired extension and dedicated daemon on 53255. A connected local MCP client uses `gemini-app-mcp --connect` with the same environment. For the old Chrome extension, only sync explicitly with `env GEMINI_EXTENSION_DIR="$HOME/.local/share/gemini-app-bridge/extension" gemini-bridge --port 17321 --config "$HOME/.local/share/gemini-app-mcp/bridge.json" sync-extension`. Do not sync the Orca extension as a repair step while it is in use.
+- On tuf3 port 53255, create private output directories under `"${XDG_STATE_HOME:-$HOME/.local/state}/gemini-app-bridge-orca"`. The `/tmp` output examples below apply only to a daemon whose configured output root allows those paths.
+- For strict history, use `conversations --fast-only` or `read <conversationId> --fast-only` and require `transport=fast_rpc`. This requires a matching daemon and extension. Omit this flag for explicit same-turn artifact download.
 
 ## Mode Routing Policy (`--mode task` vs `--mode chat`)
 

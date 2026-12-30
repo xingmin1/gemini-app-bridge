@@ -1093,8 +1093,8 @@ Core Commands:
     --hour <0..23>  --minute <0..59>  --every <1..365>  --unit day|week|month|year
     --days-of-week <1..7,...>  --repeat-count <1..1000>  --time-zone <iana>
     --model <m>  --language-code <code>  --conversation-id <id>  --no-auto-confirm  --auth-user <slot>
-  conversations [--limit <1..200>] [--query <text>]
-  read [<conversationId>] [--last-turns <1..100>] [--thoughts] [--output-dir <dir> --turn-index <n>]
+  conversations [--limit <1..200>] [--query <text>] [--fast-only]
+  read [<conversationId>] [--last-turns <1..100>] [--thoughts] [--fast-only] [--output-dir <dir> --turn-index <n>]
   new-chat [--model <m>] [--temporary]
   send [<conversationId>] <prompt>
     --conversation-id <id>  --new-chat  --no-keep-history  --model <m>
@@ -1266,18 +1266,21 @@ async function main() {
     }
     case "conversations": {
       const parsed = parseCliArgs(rest, {
+        "fast-only": { type: "boolean" },
         ...GLOBAL_SPECS,
         limit: { type: "string" },
         query: { type: "string" },
       });
       if (parsed.opts.help) return printHelp();
       return cmdSimpleTool("gemini_list_conversations", parsed, (o, pos) => ({
+        ...(o["fast-only"] ? { fastOnly: true } : {}),
         ...(o.limit ? { limit: parseIntStrict(o.limit, "--limit", 1, 200) } : {}),
         ...(o.query || pos[0] ? { query: o.query || pos[0] } : {}),
       }));
     }
     case "read": {
       const parsed = parseCliArgs(rest, {
+        "fast-only": { type: "boolean" },
         ...GLOBAL_SPECS,
         "last-turns": { type: "string" },
         "output-dir": { type: "string" },
@@ -1290,6 +1293,7 @@ async function main() {
         "gemini_get_conversation",
         parsed,
         (o, pos) => ({
+          ...(o["fast-only"] ? { fastOnly: true } : {}),
           ...(pos[0] ? { conversationId: pos[0] } : {}),
           ...(o["last-turns"] ? { lastNTurns: parseIntStrict(o["last-turns"], "--last-turns", 1, 100) } : {}),
           ...(o["output-dir"] ? { downloadArtifactsDir: o["output-dir"] } : {}),

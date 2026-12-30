@@ -25,6 +25,7 @@ function extractCodeBlocksFromMd(md: string): CodeBlock[] {
 }
 
 const GET_CONVERSATION_INPUT = {
+  fastOnly: z.boolean().default(false).describe("Require fast RPC without browser history fallback."),
   conversationId: z.string().min(1).optional().describe("Conversation ID or URL."),
   lastNTurns: z.number().int().min(1).max(100).default(10).describe("Recent turns limit."),
   includeThoughts: z.boolean().default(false).describe("Include thoughts."),
@@ -33,6 +34,7 @@ const GET_CONVERSATION_INPUT = {
 };
 
 const LIST_CONVERSATIONS_INPUT = {
+  fastOnly: z.boolean().default(false).describe("Require fast RPC without sidebar fallback."),
   limit: z.number().int().min(1).max(200).default(20).describe("Max conversations."),
   query: z.string().optional().describe("Case-insensitive title/ID filter."),
 };
@@ -59,8 +61,11 @@ export function registerHistoryTools(
       },
       inputSchema: GET_CONVERSATION_INPUT,
     },
-    async ({ conversationId, lastNTurns, includeThoughts, downloadArtifactsDir, artifactTurnIndex }) => {
+    async ({ conversationId, lastNTurns, includeThoughts, downloadArtifactsDir, artifactTurnIndex, fastOnly }) => {
       try {
+        if (fastOnly && (!conversationId || downloadArtifactsDir || artifactTurnIndex !== undefined || !driver.fastGetConversation)) {
+          throw new Error("FAST_HISTORY_UNAVAILABLE: Strict read requires a conversation ID and a fast driver, without artifact download.");
+        }
         if (downloadArtifactsDir && !conversationId) {
           throw new Error("A conversation ID is required to download existing artifacts.");
         }
@@ -77,7 +82,11 @@ export function registerHistoryTools(
               conversationId,
               lastNTurns,
               includeThoughts,
+              ...(fastOnly ? { fastOnly: true } : {}),
             });
+            if (fastOnly && fastConv.transport !== "fast_rpc") {
+              throw new Error("FAST_HISTORY_UNCONFIRMED: The extension did not confirm strict fast read.");
+            }
             const turns = fastConv.turns.map((t) => {
               const md = stripGeminiCites(
                 t.assistantMarkdown.replace(FAST_CODE_MARKER_RE, "```$1"),
@@ -110,6 +119,7 @@ export function registerHistoryTools(
             });
           } catch (fastErr) {
             const msg = fastErr instanceof Error ? fastErr.message : String(fastErr);
+            if (fastOnly) throw fastErr;
             if (msg.includes("NEEDS_LOGIN:")) {
               return okToolResult({
                 ok: false,
@@ -228,8 +238,15 @@ export function registerHistoryTools(
       },
       inputSchema: LIST_CONVERSATIONS_INPUT,
     },
-    async ({ limit, query }) => {
+    async ({ limit, query, fastOnly }) => {
       try {
+        if (fastOnly) {
+          if (!driver.fastListConversations) {
+            throw new Error("FAST_HISTORY_UNAVAILABLE: Driver does not support strict fast list.");
+          }
+          const conversations = await driver.fastListConversations({ limit, query });
+          return okToolResult({ ok: true, transport: "fast_rpc", conversations });
+        }
         const listOnce = async () => {
           const res = await driver.listConversations({ limit, query });
           if (res.gateSnapshot) {

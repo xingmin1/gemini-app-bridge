@@ -114,6 +114,7 @@ export interface FastConversationTurn {
 }
 
 export interface FastGetConversationResult {
+  transport?: "fast_rpc";
   conversationId: string;
   url: string;
   title: string | null;
@@ -294,12 +295,14 @@ export interface GeminiDriver {
     task?: GeminiScheduledTask | null;
     raw?: unknown;
   }>;
+  fastListConversations?(opts: {limit: number; query?: string}): Promise<ConversationSummary[]>;
   fastGenerate?(opts: FastGenerateParams): Promise<FastGenerateResult>;
   fastGetConversation?(opts: {
     conversationId: string;
     lastNTurns: number;
     includeThoughts: boolean;
     authUser?: string;
+    fastOnly?: boolean;
   }): Promise<FastGetConversationResult>;
   cancelFastGenerate?(jobId: string): Promise<boolean>;
   deleteConversations?(conversationIds: string[], opts?: { authUser?: string }): Promise<DeleteConversationsResult>;
