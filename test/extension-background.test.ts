@@ -990,7 +990,7 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
   const source = await readFile("extension/background.js", "utf8");
   const noListener = { addListener: () => {} };
   const maZiqcPayloads: string[] = [];
-  let fault: "none" | "http" | "missing" | "bootstrap" = "none";
+  let fault: "none" | "http" | "missing" | "bootstrap" | "truncated" | "truncated_page" | "empty" = "none";
 
   const fetchMock = vi.fn(async (url: string, init?: { body?: string }) => {
     const body = typeof init?.body === "string" ? init.body : "";
@@ -1011,13 +1011,13 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
     }
     if (url.includes("rpcids=hNvQHb")) {
       return { ok: true, status: 200, type: "basic", text: async () =>
-        JSON.stringify([["wrb.fr", "hNvQHb", JSON.stringify([[]]), null, null, null, "generic"]]) };
+        JSON.stringify([["wrb.fr", "hNvQHb", JSON.stringify(fault === "truncated" ? [] : [[]]), null, null, null, "generic"]]) };
     }
     if (url.includes("rpcids=MaZiqc")) {
       const decoded = decodeURIComponent(body);
       maZiqcPayloads.push(decoded);
       if (decoded.includes("cursor_p2")) {
-        const page2 = [null, null, [["c_recent_3", "Recent Page 2"]]];
+        const page2 = fault === "truncated_page" ? [] : [null, null, [["c_recent_3", "Recent Page 2"]]];
         return {
           ok: true,
           status: 200,
@@ -1026,8 +1026,9 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
             `)]}'\n100\n${JSON.stringify([["wrb.fr", "MaZiqc", JSON.stringify(page2), null, null, null, "recent"]])}\n`,
         };
       }
-      const pinnedBody = [null, null, [["c_pin_1", "Pinned Chat"]]];
-      const recentPage1 = [null, "cursor_p2", [["c_recent_1", "Recent Unpartitioned 1"], ["c_recent_2", "Recent Unpartitioned 2"]]];
+      const pinnedBody = fault === "empty" ? [null, null, []] : [null, null, [["c_pin_1", "Pinned Chat"]]];
+      const recentPage1 = fault === "truncated" ? [] : fault === "empty" ? [null, null, []] :
+        [null, "cursor_p2", [["c_recent_1", "Recent Unpartitioned 1"], ["c_recent_2", "Recent Unpartitioned 2"]]];
       return {
         ok: true,
         status: 200,
@@ -1087,6 +1088,16 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
   const read = () => invoke("strict_get_conversation", { conversationId: "fixture123" });
   await expect(list()).resolves.toMatchObject({ transport: "fast_rpc", conversations: res });
   await expect(read()).resolves.toMatchObject({ transport: "fast_rpc", turns: [] });
+
+  fault = "empty";
+  await expect(list()).resolves.toMatchObject({ transport: "fast_rpc", conversations: [] });
+  await expect(read()).resolves.toMatchObject({ transport: "fast_rpc", turns: [] });
+
+  fault = "truncated";
+  await expect(list()).rejects.toThrow("FAST_LIST_CONVERSATIONS_FAILED");
+  await expect(read()).rejects.toThrow("FAST_GET_CONVERSATION_FAILED");
+  fault = "truncated_page";
+  await expect(list()).rejects.toThrow("FAST_LIST_CONVERSATIONS_FAILED");
 
   fault = "missing";
   await expect(list()).rejects.toThrow("FAST_LIST_CONVERSATIONS_FAILED");

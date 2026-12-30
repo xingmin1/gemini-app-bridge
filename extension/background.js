@@ -4699,7 +4699,7 @@ async function fastListConversations(params = {}) {
     { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, null, buildListFilter(0)]), identifier: "recent" },
   ], fastOnly);
   const validPage = (p) => p.rpcid === "MaZiqc" && !p.error && Array.isArray(p.body) &&
-    (p.body[2] == null || Array.isArray(p.body[2]));
+    Array.isArray(p.body[2]);
   if (fastOnly && (firstParts.some((p) => p.error) ||
       !["pinned", "recent"].every((id) => firstParts.some((p) => p.identifier === id && validPage(p))))) {
     throw new Error("FAST_LIST_CONVERSATIONS_FAILED: Incomplete or rejected pinned/recent RPC response.");
@@ -4951,7 +4951,7 @@ async function fastGetConversation(params = {}) {
   const errPart = parts.find((p) => p.rpcid === "hNvQHb" && p.error) || parts.find((p) => p.error);
   const okPart = parts.find((p) => p.rpcid === "hNvQHb" && !p.error);
   if (!okPart?.body || (fastOnly && (errPart || !Array.isArray(okPart.body) ||
-      (okPart.body[0] != null && !Array.isArray(okPart.body[0]))))) {
+      !Array.isArray(okPart.body[0])))) {
     const errMsg = errPart?.error || "hNvQHb returned no conversation payload.";
     if (errPart?.errorCode === 5 || /not[ _-]found/i.test(errMsg)) {
       throw new Error(`CONVERSATION_NOT_FOUND: Conversation "${cleanCid}" does not exist or was deleted on Gemini Web.`);
